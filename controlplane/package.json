@@ -1,0 +1,15 @@
+{
+  "name": "proxfly-controlplane",
+  "version": "0.1.0",
+  "description": "ProxFly Control Plane — control plane поверх Proxmox VE (адаптер, job-engine, сага провижининга, лайфцикл услуг)",
+  "type": "commonjs",
+  "scripts": {
+    "api": "node server/index.js",
+    "worker": "node server/worker.js",
+    "dev": "PROXFLY_RUN_WORKER=1 node server/index.js",
+    "test": "node test/smoke.mjs"
+  },
+  "engines": { "node": ">=22.13" },
+  "optionalDependencies": { "pg": "^8.11.0" },
+  "license": "MIT"
+}

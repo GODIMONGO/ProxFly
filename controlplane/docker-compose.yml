@@ -1,0 +1,55 @@
+# ProxFly Control Plane — production-контур (карта, блок A/K).
+# API (stateless, масштабируется) + воркеры (по нагрузке) + PostgreSQL.
+# noVNC-консоль и API проксируются наружу через reverse-proxy с TLS.
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: proxfly
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+      POSTGRES_DB: proxfly
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # Публикуем только на localhost хоста
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U proxfly"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: .
+    restart: unless-stopped
+    # host-сеть: API ходит к pveproxy на 127.0.0.1:8006 самой ноды
+    network_mode: host
+    environment:
+      DATABASE_URL: postgres://proxfly:${DB_PASSWORD}@127.0.0.1:5432/proxfly
+      PROXFLY_SECRET_KEY: ${PROXFLY_SECRET_KEY:?set PROXFLY_SECRET_KEY}
+      PROXFLY_JWT_SECRET: ${PROXFLY_JWT_SECRET:?set PROXFLY_JWT_SECRET}
+      API_PORT: "8090"
+      BIND: "127.0.0.1"
+    command: ["node", "server/index.js"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  worker:
+    build: .
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      DATABASE_URL: postgres://proxfly:${DB_PASSWORD}@127.0.0.1:5432/proxfly
+      PROXFLY_SECRET_KEY: ${PROXFLY_SECRET_KEY}
+      PROXFLY_JWT_SECRET: ${PROXFLY_JWT_SECRET}
+      PVE_MAX_CONCURRENT: "8"
+    command: ["node", "server/worker.js"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

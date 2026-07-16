@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Консоль — ProxFly</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%234f8cff'/><text x='50' y='72' font-size='60' font-family='sans-serif' font-weight='bold' fill='white' text-anchor='middle'>P</text></svg>">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { height: 100%; background: #0d1117; color: #e6edf3; font-family: 'Segoe UI', system-ui, sans-serif; }
+    .bar {
+      display: flex; align-items: center; gap: 12px;
+      padding: 8px 14px; background: #161b22; border-bottom: 1px solid #2a3244;
+      font-size: 13px;
+    }
+    .bar .title { font-weight: 700; }
+    .bar .status { color: #8b96a8; }
+    .bar .status.ok { color: #3fb950; }
+    .bar .status.err { color: #f85149; }
+    .bar button {
+      background: #1c2333; color: #e6edf3; border: 1px solid #2a3244;
+      border-radius: 6px; padding: 4px 12px; cursor: pointer; font-size: 12px;
+    }
+    .bar button:hover { border-color: #4f8cff; }
+    .spacer { flex: 1; }
+    #screen { height: calc(100% - 38px); }
+    .center {
+      height: calc(100% - 38px); display: flex; align-items: center;
+      justify-content: center; flex-direction: column; gap: 12px; color: #8b96a8;
+    }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <span class="title"><span id="vm-name">Консоль</span></span>
+    <span class="status" id="status">подключение…</span>
+    <span class="spacer"></span>
+    <button id="btn-paste" title="Вставить текст из буфера обмена в консоль">Вставить</button>
+    <button id="btn-cad" title="Отправить Ctrl+Alt+Del">Ctrl+Alt+Del</button>
+    <button id="btn-reconnect">Переподключить</button>
+  </div>
+  <div id="screen"></div>
+
+  <script type="module">
+    import RFB from '/vendor/novnc/core/rfb.js';
+
+    const params = new URLSearchParams(location.search);
+    const vmid = params.get('vmid');
+    const statusEl = document.getElementById('status');
+    const nameEl = document.getElementById('vm-name');
+    let rfb = null;
+
+    function setStatus(text, cls = '') {
+      statusEl.textContent = text;
+      statusEl.className = 'status ' + cls;
+    }
+
+    async function connect() {
+      if (!vmid) return setStatus('не указан vmid', 'err');
+      setStatus('получение тикета…');
+      try {
+        const res = await fetch(`/api/vms/${vmid}/console`, { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status);
+        nameEl.textContent = `${data.name} (#${data.vmid})`;
+        document.title = `${data.name} — консоль ProxFly`;
+
+        const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+        const url = `${proto}://${location.host}/ws/console/${data.token}`;
+        if (rfb) rfb.disconnect();
+        rfb = new RFB(document.getElementById('screen'), url, {
+          wsProtocols: ['binary'],
+          credentials: { password: data.password },  // одноразовый VNC-пароль (generate-password)
+        });
+        rfb.scaleViewport = true;
+        rfb.resizeSession = false;
+        rfb.addEventListener('connect', () => setStatus('подключено', 'ok'));
+        rfb.addEventListener('disconnect', (e) =>
+          setStatus(e.detail.clean ? 'отключено' : 'разрыв соединения', 'err'));
+        rfb.addEventListener('securityfailure', (e) =>
+          setStatus('ошибка авторизации VNC: ' + (e.detail.reason || ''), 'err'));
+      } catch (err) {
+        setStatus(err.message, 'err');
+      }
+    }
+
+    document.getElementById('btn-cad').addEventListener('click', () => rfb?.sendCtrlAltDel());
+    document.getElementById('btn-reconnect').addEventListener('click', connect);
+
+    // Вставка из буфера основного ПК в консоль (noVNC clipboard)
+    async function pasteFromClipboard() {
+      if (!rfb) return;
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text) { rfb.clipboardPasteFrom(text); setStatus('вставлено ' + text.length + ' символов', 'ok'); }
+      } catch {
+        setStatus('браузер не дал доступ к буферу — разрешите чтение буфера', 'err');
+      }
+    }
+    document.getElementById('btn-paste').addEventListener('click', pasteFromClipboard);
+    // Ctrl+Shift+V — быстрая вставка
+    window.addEventListener('keydown', (e) => {
+      if (e.ctrlKey && e.shiftKey && (e.key === 'V' || e.key === 'v')) { e.preventDefault(); pasteFromClipboard(); }
+    });
+    // Нативная вставка (Ctrl+V когда фокус вне канваса)
+    window.addEventListener('paste', (e) => {
+      const text = e.clipboardData?.getData('text');
+      if (text && rfb) { rfb.clipboardPasteFrom(text); setStatus('вставлено ' + text.length + ' символов', 'ok'); }
+    });
+
+    connect();
+  </script>
+</body>
+</html>

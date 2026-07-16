@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Консоль — ProxFly Cloud</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🖥</text></svg>">
+  <style>
+    *{margin:0;padding:0;box-sizing:border-box}
+    html,body{height:100%;background:#0d1117;color:#e6edf3;font-family:'Segoe UI',system-ui,sans-serif}
+    .bar{display:flex;align-items:center;gap:12px;padding:8px 14px;background:#161b22;border-bottom:1px solid #2a3244;font-size:13px}
+    .bar .t{font-weight:700}.bar .s{color:#8b96a8}.bar .s.ok{color:#3fb950}.bar .s.er{color:#f85149}
+    .bar button{background:#1c2333;color:#e6edf3;border:1px solid #2a3244;border-radius:6px;padding:4px 12px;cursor:pointer;font-size:12px}
+    .bar button:hover{border-color:#4f8cff}
+    .sp{flex:1}
+    #screen{height:calc(100% - 38px)}
+    .c{height:calc(100% - 38px);display:flex;align-items:center;justify-content:center;color:#8b96a8}
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <span class="t">🖥 <span id="nm">Консоль</span></span>
+    <span class="s" id="st">подключение…</span>
+    <span class="sp"></span>
+    <button id="cad">Ctrl+Alt+Del</button>
+    <button id="rc">Переподключить</button>
+  </div>
+  <div id="screen"></div>
+  <script type="module">
+    import RFB from '/vendor/novnc/core/rfb.js';
+    const params=new URLSearchParams(location.search);
+    const id=params.get('id');
+    const st=document.getElementById('st'), nm=document.getElementById('nm');
+    let rfb=null;
+    const set=(t,c='')=>{st.textContent=t;st.className='s '+c;};
+    async function connect(){
+      if(!id) return set('не указан id','er');
+      set('получение доступа…');
+      try{
+        const res=await fetch(`/api/services/${id}/console`,{method:'POST'});
+        const d=await res.json();
+        if(!res.ok) throw new Error(d.error||('HTTP '+res.status));
+        nm.textContent=d.name; document.title=d.name+' — консоль';
+        const proto=location.protocol==='https:'?'wss':'ws';
+        const url=`${proto}://${location.host}/ws/console/${d.token}`;
+        if(rfb) rfb.disconnect();
+        rfb=new RFB(document.getElementById('screen'),url,{
+          wsProtocols:['binary'],
+          credentials:{ password: d.password }   // одноразовый VNC-пароль (generate-password)
+        });
+        rfb.scaleViewport=true;
+        rfb.addEventListener('connect',()=>set('подключено','ok'));
+        rfb.addEventListener('disconnect',e=>set(e.detail.clean?'отключено':'разрыв соединения','er'));
+        rfb.addEventListener('securityfailure',e=>set('ошибка VNC-авторизации: '+(e.detail.reason||''),'er'));
+      }catch(e){ set(e.message,'er'); }
+    }
+    document.getElementById('cad').onclick=()=>rfb?.sendCtrlAltDel();
+    document.getElementById('rc').onclick=connect;
+    connect();
+  </script>
+</body>
+</html>

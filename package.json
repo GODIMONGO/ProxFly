@@ -1,0 +1,13 @@
+{
+  "name": "proxfly",
+  "version": "1.1.0",
+  "description": "Лёгкая панель управления Proxmox VE с биллинг-API и многопользовательностью",
+  "main": "server/app.js",
+  "scripts": {
+    "start": "node server/app.js"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "license": "MIT"
+}

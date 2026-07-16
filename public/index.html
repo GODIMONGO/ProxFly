@@ -1,0 +1,1149 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ProxFly — панель управления Proxmox</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%234f8cff'/><text x='50' y='72' font-size='60' font-family='sans-serif' font-weight='bold' fill='white' text-anchor='middle'>P</text></svg>">
+  <link rel="stylesheet" href="/vendor/css/materialdesignicons.min.css">
+  <link rel="stylesheet" href="/vendor/css/vuetify.min.css">
+  <link rel="stylesheet" href="/vendor/css/uPlot.min.css">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<!-- ВАЖНО: это in-DOM шаблон Vue — самозакрывающиеся теги компонентов недопустимы -->
+<div id="app" v-cloak>
+  <v-app>
+
+    <!-- ══ Заставка на время проверки сессии (чтобы не мигала форма входа) ══ -->
+    <template v-if="booting">
+      <v-main class="login-bg">
+        <v-container class="fill-height" fluid>
+          <v-row align="center" justify="center">
+            <v-col cols="auto" class="text-center">
+              <v-progress-circular indeterminate color="primary" size="36" width="3"></v-progress-circular>
+            </v-col>
+          </v-row>
+        </v-container>
+      </v-main>
+    </template>
+
+    <!-- ══ Экран входа / первичная настройка ══ -->
+    <template v-else-if="!user">
+      <v-main class="login-bg">
+        <v-container class="fill-height" fluid>
+          <v-row align="center" justify="center">
+            <v-col cols="12" sm="8" md="5" lg="4" xl="3">
+              <v-card class="pa-6 login-card" elevation="12" rounded="xl">
+                <div class="text-center mb-6">
+                  <h1 class="text-h4 font-weight-bold" style="color:#fff">ProxFly</h1>
+                  <div class="text-medium-emphasis mt-1">
+                    {{ needsSetup ? 'Первый запуск: создайте администратора' : 'Панель управления Proxmox VE' }}
+                  </div>
+                </div>
+                <v-form @submit.prevent="doLogin">
+                  <v-text-field v-model="loginForm.username" label="Пользователь"
+                    prepend-inner-icon="mdi-account" variant="outlined" density="comfortable"
+                    autocomplete="username" class="mb-2" hide-details="auto"></v-text-field>
+                  <v-text-field v-model="loginForm.password" label="Пароль" type="password"
+                    prepend-inner-icon="mdi-lock" variant="outlined" density="comfortable"
+                    autocomplete="current-password" class="mb-2" hide-details="auto"></v-text-field>
+                  <v-text-field v-if="needsSetup" v-model="loginForm.password2" label="Пароль ещё раз"
+                    type="password" prepend-inner-icon="mdi-lock-check" variant="outlined"
+                    density="comfortable" class="mb-2" hide-details="auto"></v-text-field>
+                  <v-alert v-if="loginError" type="error" density="compact" variant="tonal" class="mb-3">
+                    {{ loginError }}
+                  </v-alert>
+                  <v-btn type="submit" block size="large" color="primary" :loading="loginBusy" class="mt-2">
+                    {{ needsSetup ? 'Создать администратора' : 'Войти' }}
+                  </v-btn>
+                </v-form>
+              </v-card>
+            </v-col>
+          </v-row>
+        </v-container>
+      </v-main>
+    </template>
+
+    <!-- ══ Основной интерфейс ══ -->
+    <template v-else>
+      <v-navigation-drawer permanent :rail="$vuetify.display.smAndDown" width="230">
+        <div class="d-flex align-center pa-4">
+          <span class="text-h6 font-weight-bold" style="color:#fff" v-if="!$vuetify.display.smAndDown">ProxFly</span>
+        </div>
+        <v-divider></v-divider>
+        <v-list nav density="comfortable">
+          <v-list-item v-for="item in navMain" :key="item.route"
+            :prepend-icon="item.icon" :title="item.title"
+            :active="route === item.route" color="primary" rounded="lg"
+            @click="navigate(item.route)"></v-list-item>
+          <v-list-group value="admin" v-if="navAdmin.length">
+            <template #activator="{ props }">
+              <v-list-item v-bind="props" prepend-icon="mdi-shield-crown" title="Админка" rounded="lg"></v-list-item>
+            </template>
+            <v-list-item v-for="item in navAdmin" :key="item.route"
+              :prepend-icon="item.icon" :title="item.title"
+              :active="route === item.route" color="primary" rounded="lg"
+              @click="navigate(item.route)"></v-list-item>
+          </v-list-group>
+        </v-list>
+        <template #append>
+          <v-divider></v-divider>
+          <v-list density="compact">
+            <v-list-item :title="user.username"
+              :subtitle="user.role === 'admin' ? 'администратор' : 'клиент'"
+              prepend-icon="mdi-account-circle">
+              <template #append>
+                <v-btn icon="mdi-logout" variant="text" size="small" title="Выйти" @click="doLogout"></v-btn>
+              </template>
+            </v-list-item>
+          </v-list>
+        </template>
+      </v-navigation-drawer>
+
+      <v-app-bar flat border density="comfortable">
+        <v-app-bar-title class="font-weight-bold">{{ pageTitle }}</v-app-bar-title>
+        <v-text-field v-if="route === 'guests' || route === 'servers'" v-model="search" placeholder="Поиск серверов…"
+          prepend-inner-icon="mdi-magnify" variant="solo-filled" flat density="compact"
+          hide-details single-line style="max-width:280px" class="mr-3" clearable></v-text-field>
+      </v-app-bar>
+
+      <v-main>
+        <v-progress-linear v-if="anyBusy" indeterminate color="primary" height="3"></v-progress-linear>
+        <v-container fluid class="pa-6">
+
+          <!-- ── Серверы (карточки; «Мои серверы» для всех / «Серверы» для админа) ── -->
+          <template v-if="route === 'guests' || route === 'servers'">
+            <div class="d-flex align-center mb-4" v-if="route === 'servers'">
+              <v-btn color="primary" prepend-icon="mdi-plus" @click="openCreateDialog">Создать сервер</v-btn>
+              <v-spacer></v-spacer>
+              <span class="text-medium-emphasis text-body-2">Всего: {{ filteredGuests.length }}</span>
+            </div>
+            <div v-if="!filteredGuests.length" class="text-center text-medium-emphasis py-16">
+              <v-icon size="52" class="mb-2">mdi-server-off</v-icon>
+              <div>{{ route === 'servers' ? 'Серверов нет' : 'У вас пока нет серверов' }}</div>
+            </div>
+            <v-row v-else dense>
+              <v-col v-for="s in filteredGuests" :key="s.vmid" cols="12" sm="6" xl="4">
+                <v-card rounded="lg" class="pa-4" style="height:100%">
+                  <div class="d-flex align-start justify-space-between mb-3 ga-2">
+                    <div style="min-width:0">
+                      <div class="font-weight-bold text-truncate server-link" style="cursor:pointer" @click="openServer(s)" title="Открыть панель управления">{{ s.name }}</div>
+                      <div class="text-caption text-medium-emphasis">#{{ s.vmid }} · {{ s.type === 'qemu' ? 'KVM' : 'LXC' }} · {{ s.node }}</div>
+                      <div v-if="route === 'servers'" class="text-caption text-medium-emphasis">
+                        <v-icon size="12">mdi-account</v-icon>
+                        {{ ownerOf(s.vmid) || 'без владельца' }}
+                      </div>
+                    </div>
+                    <v-chip v-if="s.suspended" size="small" color="error" variant="tonal" prepend-icon="mdi-lock">заблок.</v-chip>
+                    <v-chip v-else size="small" variant="flat" :color="s.status === 'running' ? 'success' : 'grey-darken-1'">{{ statusRu(s.status) }}</v-chip>
+                  </div>
+                  <v-row dense class="text-center mb-3">
+                    <v-col cols="3"><div class="text-caption text-medium-emphasis">CPU</div><div class="mono">{{ s.status==='running' ? Math.round(s.cpu*100)+'%' : '—' }}</div></v-col>
+                    <v-col cols="3"><div class="text-caption text-medium-emphasis">RAM</div><div class="mono">{{ s.status==='running' ? fmtBytes(s.mem) : '—' }}</div></v-col>
+                    <v-col cols="3"><div class="text-caption text-medium-emphasis">Диск</div><div class="mono">{{ fmtBytes(s.disk) }}</div></v-col>
+                    <v-col cols="3"><div class="text-caption text-medium-emphasis">Аптайм</div><div class="mono">{{ fmtUptime(s.uptime) }}</div></v-col>
+                  </v-row>
+                  <div v-if="!s.suspended || isAdmin" class="d-flex align-center ga-2">
+                    <v-btn v-if="s.status==='running'" size="small" variant="tonal" prepend-icon="mdi-power"
+                      :loading="busyVm===s.vmid" :disabled="busyVm===s.vmid" @click="guestAction(s,'shutdown')">Выкл</v-btn>
+                    <v-btn v-else size="small" color="primary" prepend-icon="mdi-play"
+                      :loading="busyVm===s.vmid" :disabled="busyVm===s.vmid" @click="guestAction(s,'start')">Запустить</v-btn>
+                    <v-btn size="small" variant="tonal" prepend-icon="mdi-console" @click="openConsole(s)">Консоль</v-btn>
+                    <v-spacer></v-spacer>
+                    <v-menu location="bottom end">
+                      <template #activator="{ props }">
+                        <v-btn v-bind="props" size="small" variant="tonal" icon="mdi-dots-vertical"></v-btn>
+                      </template>
+                      <v-list density="comfortable" min-width="240" rounded="lg">
+                        <v-list-item @click="openServer(s)" prepend-icon="mdi-open-in-app" title="Открыть панель управления"></v-list-item>
+                        <v-list-item @click="openConsole(s)" prepend-icon="mdi-console" title="Консоль (VNC)"></v-list-item>
+                        <v-list-item @click="openVmDialog(s)" prepend-icon="mdi-chart-line" title="Мониторинг · снимки · бекапы"></v-list-item>
+                        <v-list-item @click="openConnDialog(s)" prepend-icon="mdi-lan-connect" title="Данные подключения"></v-list-item>
+                        <v-list-item v-if="s.status==='running'" @click="guestAction(s,'reboot')" prepend-icon="mdi-restart" title="Перезагрузить"></v-list-item>
+                        <v-list-item @click="openReinstallDialog(s)" prepend-icon="mdi-harddisk" title="Переустановить ОС"></v-list-item>
+                        <v-list-item @click="openPasswordDialog(s)" prepend-icon="mdi-form-textbox-password" title="Сменить пароль"></v-list-item>
+                        <template v-if="isAdmin">
+                          <v-divider class="my-1"></v-divider>
+                          <v-list-item @click="copyServerLink(s)" prepend-icon="mdi-link-variant" title="Скопировать ссылку на сервер"></v-list-item>
+                          <v-list-item @click="openAssignDialog(s)" prepend-icon="mdi-account-arrow-right" title="Назначить владельца"></v-list-item>
+                          <v-list-item @click="openEditDialog(s)" prepend-icon="mdi-pencil" title="Редактировать"></v-list-item>
+                          <v-list-item v-if="s.suspended" @click="unsuspend(s)" prepend-icon="mdi-lock-open" title="Разблокировать"></v-list-item>
+                          <v-list-item v-else @click="openSuspendDialog(s)" prepend-icon="mdi-lock" title="Заблокировать (биллинг)"></v-list-item>
+                          <v-list-item v-if="s.status==='running'" @click="confirmStop(s)" prepend-icon="mdi-stop" title="Жёсткий стоп" base-color="error"></v-list-item>
+                          <v-list-item @click="deleteServer(s)" prepend-icon="mdi-delete" title="Удалить сервер" base-color="error"></v-list-item>
+                        </template>
+                      </v-list>
+                    </v-menu>
+                  </div>
+                  <div v-else class="text-caption text-error">Заблокирован — обратитесь в поддержку</div>
+                </v-card>
+              </v-col>
+            </v-row>
+          </template>
+
+          <!-- ── Задачи ── -->
+          <template v-if="route === 'tasks'">
+            <v-card rounded="lg">
+              <v-data-table :headers="taskHeaders" :items="tasks" density="comfortable" hover
+                :items-per-page="25" no-data-text="Задач нет"
+                :items-per-page-options="[10, 25, 50]" items-per-page-text="На странице:"
+                page-text="{0}–{1} из {2}">
+                <template #item.type="{ item }"><span class="mono">{{ item.type }}</span></template>
+                <template #item.starttime="{ item }">
+                  {{ new Date(item.starttime * 1000).toLocaleString('ru-RU') }}
+                </template>
+                <template #item.status="{ item }">
+                  <v-chip v-if="!item.endtime" size="small" color="warning" variant="tonal">выполняется</v-chip>
+                  <v-chip v-else-if="!item.status || item.status === 'OK'" size="small" color="success" variant="tonal">OK</v-chip>
+                  <v-chip v-else size="small" color="error" variant="tonal" :title="item.status">ошибка</v-chip>
+                </template>
+              </v-data-table>
+            </v-card>
+          </template>
+
+          <!-- ── Пользователи ── -->
+          <template v-if="route === 'users'">
+            <v-btn color="primary" prepend-icon="mdi-account-plus" class="mb-4" @click="openUserDialog(null)">
+              Добавить пользователя
+            </v-btn>
+            <v-card rounded="lg">
+              <v-data-table :headers="userHeaders" :items="users" density="comfortable" hover
+                no-data-text="Пользователей нет" items-per-page-text="На странице:"
+                page-text="{0}–{1} из {2}">
+                <template #item.username="{ item }">
+                  <span class="font-weight-bold">{{ item.username }}</span>
+                </template>
+                <template #item.role="{ item }">
+                  <v-chip size="small" :color="item.role === 'admin' ? 'warning' : 'success'" variant="tonal">
+                    {{ item.role === 'admin' ? 'администратор' : 'клиент' }}
+                  </v-chip>
+                </template>
+                <template #item.vms="{ item }">
+                  <span class="mono">{{ (item.vms || []).map(v => '#' + v).join(', ') || '—' }}</span>
+                </template>
+                <template #item.createdAt="{ item }">
+                  {{ item.createdAt ? new Date(item.createdAt).toLocaleDateString('ru-RU') : '—' }}
+                </template>
+                <template #item.actions="{ item }">
+                  <div class="d-flex justify-end ga-1">
+                    <v-btn size="small" variant="tonal" icon="mdi-pencil" title="Изменить"
+                      @click="openUserDialog(item)"></v-btn>
+                    <v-btn v-if="item.username !== user.username" size="small" variant="tonal"
+                      color="error" icon="mdi-delete" title="Удалить" @click="deleteUser(item)"></v-btn>
+                  </div>
+                </template>
+              </v-data-table>
+            </v-card>
+          </template>
+
+          <!-- ── API-ключи ── -->
+          <template v-if="route === 'apikeys'">
+            <v-card rounded="lg" class="pa-4 mb-4" variant="tonal" color="primary">
+              <div class="d-flex align-center mb-2">
+                <v-icon class="mr-2">mdi-link-variant</v-icon>
+                <span class="text-h6">Интеграция с биллингом</span>
+              </div>
+              <div class="text-body-2" style="line-height:1.9">
+                API-ключ передаётся в заголовке <code>X-API-Key</code>.<br>
+                <code>GET /api/billing/vms</code> — список машин ·
+                <code>POST /api/billing/vms/{vmid}/suspend</code> — заблокировать ·
+                <code>POST /api/billing/vms/{vmid}/unsuspend</code> — восстановить ·
+                <code>POST /api/billing/users</code> — создать клиента ·
+                <code>POST /api/billing/vms/{vmid}/assign</code> — привязать машину.
+                Полное описание — в README.
+              </div>
+            </v-card>
+            <v-btn color="primary" prepend-icon="mdi-key-plus" class="mb-4" @click="keyDialog = true">
+              Создать ключ
+            </v-btn>
+            <v-card rounded="lg">
+              <v-data-table :headers="keyHeaders" :items="apiKeys" density="comfortable" hover
+                no-data-text="Ключей пока нет" items-per-page-text="На странице:"
+                page-text="{0}–{1} из {2}">
+                <template #item.name="{ item }"><span class="font-weight-bold">{{ item.name }}</span></template>
+                <template #item.id="{ item }"><span class="mono">{{ item.id }}</span></template>
+                <template #item.createdAt="{ item }">
+                  {{ new Date(item.createdAt).toLocaleString('ru-RU') }}
+                </template>
+                <template #item.actions="{ item }">
+                  <div class="d-flex justify-end">
+                    <v-btn size="small" variant="tonal" color="error" prepend-icon="mdi-key-remove"
+                      @click="deleteKey(item)">Отозвать</v-btn>
+                  </div>
+                </template>
+              </v-data-table>
+            </v-card>
+          </template>
+
+          <!-- ── Шаблоны ОС (админ) ── -->
+          <template v-if="route === 'templates'">
+            <div class="text-medium-emphasis text-body-2 mb-3">
+              Доступные для установки образы ОС (шаблоны кластера). При создании или переустановке
+              сервера выбирается один из них.
+            </div>
+            <v-row dense class="mb-4">
+              <v-col v-for="os in osImages" :key="os.vmid" cols="12" sm="6" md="4">
+                <v-card rounded="lg" class="pa-4 d-flex align-center ga-3" style="height:100%">
+                  <v-icon size="40" color="primary">{{ osIcon(os.name) }}</v-icon>
+                  <div style="min-width:0">
+                    <div class="font-weight-bold">{{ osPretty(os.name) }}</div>
+                    <div class="text-caption text-medium-emphasis">
+                      #{{ os.vmid }} · {{ os.type === 'qemu' ? 'KVM' : 'LXC' }} · шаблон
+                    </div>
+                  </div>
+                </v-card>
+              </v-col>
+              <v-col v-if="!osImages.length" cols="12">
+                <v-card rounded="lg" class="pa-6 text-center text-medium-emphasis">
+                  Шаблоны ОС не найдены на кластере
+                </v-card>
+              </v-col>
+            </v-row>
+
+            <v-card rounded="lg" class="pa-4">
+              <div class="d-flex align-center mb-2">
+                <v-icon class="mr-2" color="primary">mdi-lifebuoy</v-icon>
+                <span class="text-subtitle-1 font-weight-medium">Rescue ISO (для KVM)</span>
+              </div>
+              <div class="text-caption text-medium-emphasis mb-3">
+                Загрузочный образ для запуска KVM-машин в режиме восстановления.
+              </div>
+              <v-select v-model="settings.rescue_iso" :items="isoItems" label="Образ ISO"
+                variant="outlined" density="compact" hide-details style="max-width:520px" clearable
+                @update:model-value="saveSettings"></v-select>
+            </v-card>
+
+            <v-card rounded="lg" class="pa-4 mt-4">
+              <div class="d-flex align-center mb-2">
+                <v-icon class="mr-2" color="primary">mdi-harddisk</v-icon>
+                <span class="text-subtitle-1 font-weight-medium">Хранилище дисков VDS</span>
+              </div>
+              <div class="text-caption text-medium-emphasis mb-3">
+                Куда класть диски новых серверов (Storage ID в Proxmox, напр. <span class="mono">vds</span>).
+                Формат <span class="mono">auto</span> — нативный для хранилища (ZFS/LVM → raw со снапшотами);
+                <span class="mono">qcow2</span> — только для dir-хранилища.
+              </div>
+              <div class="d-flex flex-wrap" style="gap:12px">
+                <v-text-field v-model="settings.vds_storage" label="Storage ID"
+                  variant="outlined" density="compact" hide-details style="max-width:280px"
+                  @blur="saveSettings"></v-text-field>
+                <v-select v-model="settings.vds_format" :items="['auto','raw','qcow2']" label="Формат диска"
+                  variant="outlined" density="compact" hide-details style="max-width:200px"
+                  @update:model-value="saveSettings"></v-select>
+              </div>
+            </v-card>
+          </template>
+
+          <!-- ── Пул IP-адресов (админ) ── -->
+          <template v-if="route === 'ippool'">
+            <v-card rounded="lg" class="pa-4 mb-4" variant="tonal" color="primary">
+              <div class="text-body-2" style="line-height:1.7">
+                Сюда добавляйте публичные IP, докупленные у провайдера. При создании сервера в режиме
+                «Выделенный IP» адрес берётся из этого пула и настраивается 1:1 NAT на машину.
+                Провайдер должен маршрутизировать эти адреса на этот сервер (<span class="mono">{{ serverIp || '…' }}</span>).
+              </div>
+            </v-card>
+            <div class="d-flex ga-2 mb-4">
+              <v-text-field v-model="ipPoolInput" label="IP-адреса (через пробел/запятую)"
+                placeholder="203.0.113.5 203.0.113.6" variant="outlined" density="comfortable" hide-details></v-text-field>
+              <v-btn color="primary" prepend-icon="mdi-plus" @click="addIps">Добавить</v-btn>
+            </div>
+            <v-card rounded="lg">
+              <v-data-table :headers="[{title:'IP',key:'address'},{title:'Статус',key:'status'},{title:'Машина',key:'vmid'},{title:'',key:'act',sortable:false,align:'end'}]"
+                :items="ipPool" density="comfortable" no-data-text="Пул пуст — добавьте купленные IP" items-per-page-text="На странице:">
+                <template #item.address="{ item }"><span class="mono">{{ item.address }}</span></template>
+                <template #item.status="{ item }">
+                  <v-chip size="small" :color="item.status === 'free' ? 'success' : 'warning'" variant="tonal">{{ item.status === 'free' ? 'свободен' : 'выдан' }}</v-chip>
+                </template>
+                <template #item.vmid="{ item }">{{ item.vmid ? '#' + item.vmid : '—' }}</template>
+                <template #item.act="{ item }">
+                  <v-btn size="small" variant="tonal" color="error" icon="mdi-delete" @click="delIp(item.address)"></v-btn>
+                </template>
+              </v-data-table>
+            </v-card>
+          </template>
+
+          <!-- ── Журнал (админ) ── -->
+          <template v-if="route === 'audit'">
+            <v-card rounded="lg">
+              <v-data-table :headers="auditHeaders" :items="auditLog" density="compact" hover
+                :items-per-page="50" no-data-text="Журнал пуст"
+                :items-per-page-options="[25, 50, 100]" items-per-page-text="На странице:"
+                page-text="{0}–{1} из {2}">
+                <template #item.at="{ item }">{{ new Date(item.at).toLocaleString('ru-RU') }}</template>
+                <template #item.action="{ item }"><span class="mono">{{ item.action }}</span></template>
+                <template #item.vmid="{ item }">{{ item.vmid ? '#' + item.vmid : '—' }}</template>
+                <template #item.details="{ item }"><span class="mono text-medium-emphasis">{{ item.details || '' }}</span></template>
+              </v-data-table>
+            </v-card>
+          </template>
+
+          <!-- ── Страница сервера: окно управления + консоль + закрытая админ-панель ── -->
+          <template v-if="route === 'server'">
+            <div v-if="!currentServer && !serverLoaded" class="text-center text-medium-emphasis py-16">
+              <v-progress-circular indeterminate color="primary" class="mb-3"></v-progress-circular>
+              <div>Загрузка сервера…</div>
+            </div>
+            <div v-else-if="!currentServer" class="text-center text-medium-emphasis py-16">
+              <v-icon size="52" class="mb-2">mdi-server-off</v-icon>
+              <div>Сервер не найден или недоступен</div>
+              <v-btn class="mt-4" variant="tonal" prepend-icon="mdi-arrow-left" @click="navigate(isAdmin ? 'servers' : 'guests')">К списку</v-btn>
+            </div>
+            <template v-else>
+              <!-- ── Шапка сервера ── -->
+              <v-card rounded="lg" class="pa-4 mb-4">
+                <div class="d-flex align-center flex-wrap ga-2">
+                  <v-btn variant="text" icon="mdi-arrow-left" size="small" title="Назад" @click="navigate(isAdmin ? 'servers' : 'guests')"></v-btn>
+                  <v-icon :icon="osIcon(currentServer.name)" size="26"></v-icon>
+                  <span class="text-h6 font-weight-bold mr-1">{{ currentServer.name }}</span>
+                  <v-chip v-if="currentServer.suspended" size="small" color="error" variant="flat" prepend-icon="mdi-lock">Заблокирован</v-chip>
+                  <v-chip v-else size="small" :color="currentServer.status==='running' ? 'success' : 'grey-darken-1'" variant="flat">{{ statusRu(currentServer.status) }}</v-chip>
+                  <v-chip v-if="vmLimits && vmLimits.net_blocked" size="small" color="error" variant="tonal" prepend-icon="mdi-wifi-off" title="Интернет отключён из-за превышения квоты трафика">Интернет заблокирован</v-chip>
+                  <v-spacer></v-spacer>
+                  <template v-if="!currentServer.suspended || isAdmin">
+                    <v-btn v-if="currentServer.status==='running'" size="small" variant="tonal" prepend-icon="mdi-restart"
+                      :loading="busyVm===currentServer.vmid" :disabled="busyVm===currentServer.vmid" @click="guestAction(currentServer,'reboot')">Перезагрузить</v-btn>
+                    <v-btn v-if="currentServer.status==='running'" size="small" variant="tonal" prepend-icon="mdi-power"
+                      :loading="busyVm===currentServer.vmid" :disabled="busyVm===currentServer.vmid" @click="guestAction(currentServer,'shutdown')">Выключить</v-btn>
+                    <v-btn v-else size="small" color="primary" variant="flat" prepend-icon="mdi-play"
+                      :loading="busyVm===currentServer.vmid" :disabled="busyVm===currentServer.vmid" @click="guestAction(currentServer,'start')">Запустить</v-btn>
+                    <v-btn size="small" variant="tonal" prepend-icon="mdi-key" @click="openPasswordDialog(currentServer)">Сбросить пароль</v-btn>
+                    <v-btn size="small" variant="tonal" prepend-icon="mdi-console" @click="openConsole(currentServer)">Консоль</v-btn>
+                  </template>
+                  <!-- Закрытое админ-меню -->
+                  <v-menu v-if="isAdmin" location="bottom end">
+                    <template #activator="{ props }">
+                      <v-btn v-bind="props" size="small" color="warning" variant="tonal" prepend-icon="mdi-shield-crown" append-icon="mdi-chevron-down">Админ</v-btn>
+                    </template>
+                    <v-list density="comfortable" min-width="250" rounded="lg">
+                      <v-list-item @click="openEditDialog(currentServer)" prepend-icon="mdi-pencil" title="Редактировать параметры"></v-list-item>
+                      <v-list-item v-if="currentServer.suspended" @click="unsuspend(currentServer)" prepend-icon="mdi-lock-open" title="Разблокировать"></v-list-item>
+                      <v-list-item v-else @click="openSuspendDialog(currentServer)" prepend-icon="mdi-lock" title="Заблокировать (suspend)"></v-list-item>
+                      <v-list-item @click="openAssignDialog(currentServer)" prepend-icon="mdi-account-arrow-right" title="Назначить владельца"></v-list-item>
+                      <v-list-item @click="copyServerLink(currentServer)" prepend-icon="mdi-link-variant" title="Скопировать ссылку на сервер"></v-list-item>
+                      <v-divider class="my-1"></v-divider>
+                      <v-list-item v-if="currentServer.status==='running'" @click="confirmStop(currentServer)" prepend-icon="mdi-stop" title="Жёсткий стоп" base-color="error"></v-list-item>
+                      <v-list-item @click="deleteServer(currentServer)" prepend-icon="mdi-delete" title="Удалить сервер" base-color="error"></v-list-item>
+                    </v-list>
+                  </v-menu>
+                </div>
+                <!-- Чипы характеристик -->
+                <div class="d-flex flex-wrap ga-2 mt-3">
+                  <v-chip size="small" variant="tonal" color="primary" prepend-icon="mdi-ip-network">IPv4: {{ serverConn && serverConn.ipv4 ? serverConn.ipv4 : '…' }}</v-chip>
+                  <v-chip v-if="serverConn && serverConn.isWin && serverConn.rdpPort" size="small" variant="tonal" color="primary" prepend-icon="mdi-microsoft-windows">RDP-порт: {{ serverConn.rdpPort }}</v-chip>
+                  <v-chip v-else-if="serverConn && serverConn.port" size="small" variant="tonal" prepend-icon="mdi-lan">SSH-порт: {{ serverConn.port }}</v-chip>
+                  <v-chip size="small" variant="tonal" prepend-icon="mdi-memory">RAM: {{ fmtBytes(currentServer.maxmem) }}</v-chip>
+                  <v-chip size="small" variant="tonal" prepend-icon="mdi-harddisk">Диск: {{ fmtBytes(currentServer.disk) }}</v-chip>
+                  <v-chip size="small" variant="tonal" prepend-icon="mdi-cpu-64-bit">{{ currentServer.maxcpu || 1 }} CPU</v-chip>
+                  <v-chip size="small" variant="tonal" prepend-icon="mdi-server">Нода: {{ currentServer.node }}</v-chip>
+                  <v-chip v-if="isAdmin" size="small" variant="tonal" prepend-icon="mdi-account">{{ ownerOf(currentServer.vmid) || 'без владельца' }}</v-chip>
+                </div>
+              </v-card>
+
+              <!-- ── Вкладки ── -->
+              <v-card rounded="lg">
+                <v-tabs v-model="serverTab" bg-color="transparent" color="primary" @update:model-value="onServerTab">
+                  <v-tab value="info"><v-icon start>mdi-information-outline</v-icon>Информация</v-tab>
+                  <v-tab value="reinstall"><v-icon start>mdi-harddisk</v-icon>Переустановка</v-tab>
+                  <v-tab value="backups"><v-icon start>mdi-archive</v-icon>Бекапы</v-tab>
+                  <v-tab value="ssh"><v-icon start>mdi-ssh</v-icon>SSH</v-tab>
+                </v-tabs>
+                <v-divider></v-divider>
+                <div class="pa-4">
+
+                  <!-- Информация: статистика -->
+                  <template v-if="serverTab === 'info'">
+                    <div class="d-flex align-center mb-3 flex-wrap ga-2">
+                      <v-icon start>mdi-chart-areaspline</v-icon>
+                      <span class="font-weight-bold">Статистика</span>
+                      <v-spacer></v-spacer>
+                      <v-btn-toggle v-model="serverTf" mandatory density="compact" color="primary" variant="outlined"
+                        @update:model-value="loadServerStats()">
+                        <v-btn value="hour" size="small">Час</v-btn>
+                        <v-btn value="day" size="small">День</v-btn>
+                        <v-btn value="week" size="small">Неделя</v-btn>
+                        <v-btn value="month" size="small">Месяц</v-btn>
+                      </v-btn-toggle>
+                    </div>
+                    <div v-if="!serverStats || !(serverStats.rrd && serverStats.rrd.length)" class="text-center text-medium-emphasis py-10">
+                      <v-progress-circular v-if="!serverStats" indeterminate size="24" class="mb-2"></v-progress-circular>
+                      <div>{{ serverStats ? 'Нет данных за период (сервер выключен?)' : 'Загрузка статистики…' }}</div>
+                    </div>
+                    <template v-else>
+                      <div class="text-caption text-medium-emphasis mt-2">Загрузка CPU, %</div>
+                      <div ref="srvCpuChart" style="width:100%"></div>
+                      <div class="text-caption text-medium-emphasis mt-3">Оперативная память</div>
+                      <div ref="srvMemChart" style="width:100%"></div>
+                      <div class="text-caption text-medium-emphasis mt-3">Сеть</div>
+                      <div ref="srvNetChart" style="width:100%"></div>
+                    </template>
+                  </template>
+
+                  <!-- Переустановка ОС -->
+                  <template v-if="serverTab === 'reinstall'">
+                    <v-alert type="warning" variant="tonal" density="compact" class="mb-4">
+                      При переустановке все данные на сервере будут удалены безвозвратно.
+                    </v-alert>
+                    <div class="text-caption text-medium-emphasis mb-2">Операционная система</div>
+                    <v-row dense class="mb-2" style="max-width:640px">
+                      <v-col v-for="os in osImages" :key="os.vmid" cols="6" md="4">
+                        <v-card variant="outlined" rounded="lg" class="pa-3 os-pick"
+                          :class="{'os-selected': reinstallForm.templateVmid === os.vmid}"
+                          @click="reinstallForm.templateVmid = os.vmid" style="cursor:pointer">
+                          <div class="d-flex align-center">
+                            <v-icon class="mr-2" :color="reinstallForm.templateVmid === os.vmid ? 'primary' : ''">{{ osImgIcon(os.name) }}</v-icon>
+                            <span class="font-weight-bold">{{ osPretty(os.name) }}</span>
+                          </div>
+                        </v-card>
+                      </v-col>
+                    </v-row>
+                    <div v-if="!osImages.length" class="text-medium-emphasis text-caption mb-2">Шаблоны ОС не найдены на кластере</div>
+                    <v-text-field v-model="reinstallForm.password" label="Новый пароль root (мин. 8)"
+                      :type="reinstallForm.show ? 'text' : 'password'" variant="outlined" density="comfortable"
+                      :append-inner-icon="reinstallForm.show ? 'mdi-eye-off' : 'mdi-eye'"
+                      @click:append-inner="reinstallForm.show = !reinstallForm.show" class="mb-2" style="max-width:420px"></v-text-field>
+                    <v-textarea v-model="reinstallForm.sshkeys" label="SSH-ключ (необязательно)"
+                      placeholder="ssh-ed25519 AAAA..." variant="outlined" density="comfortable" rows="2" auto-grow class="mb-3" style="max-width:640px"></v-textarea>
+                    <v-btn color="error" prepend-icon="mdi-harddisk" :loading="reinstallBusy" @click="submitReinstall">Переустановить систему</v-btn>
+                  </template>
+
+                  <!-- Бекапы и снимки -->
+                  <template v-if="serverTab === 'backups'">
+                    <div class="font-weight-bold mb-2">Снимки (snapshots)</div>
+                    <div v-if="vmLimits" class="d-flex align-center mb-2">
+                      <v-chip size="small" variant="tonal" :color="vmLimits.snap_used >= vmLimits.snap_limit ? 'warning' : 'primary'">
+                        Снимков: {{ vmLimits.snap_used }} из {{ vmLimits.snap_limit }}
+                      </v-chip>
+                      <v-spacer></v-spacer>
+                      <v-btn v-if="isAdmin" size="x-small" variant="text" @click="openLimitsDialog">изменить лимит</v-btn>
+                    </div>
+                    <div class="d-flex ga-2 mb-4 flex-wrap">
+                      <v-text-field v-model="snapForm.name" label="Имя снимка (латиница)" placeholder="before-update"
+                        variant="outlined" density="compact" hide-details style="max-width:260px"></v-text-field>
+                      <v-text-field v-model="snapForm.description" label="Описание" variant="outlined"
+                        density="compact" hide-details class="flex-grow-1"></v-text-field>
+                      <v-btn color="primary" prepend-icon="mdi-camera-plus" :loading="vmBusy"
+                        :disabled="!isAdmin && vmLimits && vmLimits.snap_used >= vmLimits.snap_limit"
+                        @click="createSnap">Создать</v-btn>
+                    </div>
+                    <v-list v-if="snapshots.length" density="comfortable" class="rounded-lg mb-6" style="background:rgba(255,255,255,.03)">
+                      <v-list-item v-for="s in snapshots" :key="s.name" :title="s.name"
+                        :subtitle="(s.description || '') + (s.snaptime ? ' · ' + new Date(s.snaptime * 1000).toLocaleString('ru-RU') : '')">
+                        <template #prepend><v-icon color="primary">mdi-camera</v-icon></template>
+                        <template #append>
+                          <v-btn size="small" variant="tonal" color="warning" class="mr-2"
+                            prepend-icon="mdi-backup-restore" :loading="vmBusy" @click="rollbackSnap(s)">Откатить</v-btn>
+                          <v-btn size="small" variant="tonal" color="error" icon="mdi-delete"
+                            :loading="vmBusy" @click="deleteSnap(s)"></v-btn>
+                        </template>
+                      </v-list-item>
+                    </v-list>
+                    <div v-else class="text-center text-medium-emphasis py-6 mb-4">Снимков пока нет</div>
+
+                    <v-divider class="mb-4"></v-divider>
+                    <div class="font-weight-bold mb-2">Резервные копии (бекапы)</div>
+                    <div v-if="vmLimits" class="d-flex align-center mb-2">
+                      <v-chip size="small" variant="tonal" :color="vmLimits.backup_used >= vmLimits.backup_limit ? 'warning' : 'primary'">
+                        Бекапов: {{ vmLimits.backup_used }} из {{ vmLimits.backup_limit }}
+                      </v-chip>
+                    </div>
+                    <div class="d-flex ga-2 mb-4 align-center flex-wrap">
+                      <v-select v-model="backupStorage" :items="backupStorageItems" label="Хранилище"
+                        variant="outlined" density="compact" hide-details style="max-width:280px"></v-select>
+                      <v-btn color="primary" prepend-icon="mdi-archive-plus" :loading="vmBusy"
+                        :disabled="!isAdmin && vmLimits && vmLimits.backup_used >= vmLimits.backup_limit"
+                        @click="createBk">Создать бекап</v-btn>
+                      <span v-if="vmTaskRunning" class="text-medium-emphasis text-body-2">
+                        <v-progress-circular indeterminate size="16" width="2" class="mr-1"></v-progress-circular>
+                        выполняется задача…
+                      </span>
+                    </div>
+                    <v-list v-if="backups.length" density="comfortable" class="rounded-lg" style="background:rgba(255,255,255,.03)">
+                      <v-list-item v-for="b in backups" :key="b.volid"
+                        :title="(b.volid || '').split('/').pop()"
+                        :subtitle="fmtBytes(b.size) + ' · ' + b.storage + (b.ctime ? ' · ' + new Date(b.ctime * 1000).toLocaleString('ru-RU') : '')">
+                        <template #prepend><v-icon color="secondary">mdi-archive</v-icon></template>
+                        <template #append>
+                          <v-btn size="small" variant="tonal" color="warning" prepend-icon="mdi-backup-restore" class="mr-2"
+                            :loading="vmBusy" @click="restoreBk(b)">Восстановить</v-btn>
+                          <v-btn size="small" variant="tonal" color="error" icon="mdi-delete"
+                            :loading="vmBusy" @click="deleteBk(b)"></v-btn>
+                        </template>
+                      </v-list-item>
+                    </v-list>
+                    <div v-else class="text-center text-medium-emphasis py-6">Бекапов пока нет</div>
+                  </template>
+
+                  <!-- Данные подключения (SSH для Linux, RDP для Windows) -->
+                  <template v-if="serverTab === 'ssh'">
+                    <div class="text-h6 font-weight-bold mb-4">{{ serverConn && serverConn.isWin ? 'Подключение по RDP' : 'SSH данные' }}</div>
+                    <div class="d-flex align-center py-2 ga-2">
+                      <v-icon color="primary">mdi-ip-network</v-icon>
+                      <div style="min-width:0"><div class="text-caption text-medium-emphasis">IPv4</div>
+                        <div class="mono">{{ serverConn && serverConn.ipv4 ? serverConn.ipv4 : '…' }}</div></div>
+                      <v-btn v-if="serverConn && serverConn.ipv4" size="x-small" variant="text" icon="mdi-content-copy" @click="copyText(serverConn.ipv4)"></v-btn>
+                    </div>
+                    <div v-if="serverConn && serverConn.isWin && serverConn.rdpPort" class="d-flex align-center py-2 ga-2">
+                      <v-icon color="primary">mdi-microsoft-windows</v-icon>
+                      <div><div class="text-caption text-medium-emphasis">RDP-порт</div><div class="mono">{{ serverConn.rdpPort }}</div></div>
+                    </div>
+                    <div v-else-if="serverConn && serverConn.port" class="d-flex align-center py-2 ga-2">
+                      <v-icon color="primary">mdi-lan</v-icon>
+                      <div><div class="text-caption text-medium-emphasis">SSH-порт</div><div class="mono">{{ serverConn.port }}</div></div>
+                    </div>
+                    <div class="d-flex align-center py-2 ga-2">
+                      <v-icon>mdi-account</v-icon>
+                      <div><div class="text-caption text-medium-emphasis">Пользователь</div><div class="mono">{{ serverConn && serverConn.user ? serverConn.user : 'root' }}</div></div>
+                    </div>
+                    <div class="d-flex align-center py-2 ga-2">
+                      <v-icon>mdi-server</v-icon>
+                      <div><div class="text-caption text-medium-emphasis">Нода</div><div class="mono">{{ currentServer.node }}</div></div>
+                    </div>
+                    <v-divider class="my-3"></v-divider>
+                    <div class="text-caption text-medium-emphasis mb-1">{{ serverConn && serverConn.isWin ? 'Адрес для RDP-клиента (mstsc)' : 'Команда подключения' }}</div>
+                    <div class="d-flex align-center ga-2">
+                      <code class="mono" style="flex:1;word-break:break-all">{{ serverConn ? (serverConn.isWin ? (serverConn.mode === 'ip' ? serverConn.ipv4 : serverConn.ipv4 + ':' + serverConn.rdpPort) : serverConn.ssh) : '…' }}</code>
+                      <v-btn v-if="serverConn && serverConn.ssh && serverConn.ssh !== '—'" size="small" variant="tonal" prepend-icon="mdi-content-copy"
+                        @click="copyText(serverConn.isWin ? (serverConn.mode === 'ip' ? serverConn.ipv4 : serverConn.ipv4 + ':' + serverConn.rdpPort) : serverConn.ssh)">Копировать</v-btn>
+                    </div>
+                    <v-btn class="mt-4" size="small" variant="tonal" prepend-icon="mdi-key" @click="openPasswordDialog(currentServer)">Сбросить пароль {{ serverConn && serverConn.user ? serverConn.user : 'root' }}</v-btn>
+                  </template>
+
+                </div>
+              </v-card>
+            </template>
+          </template>
+
+        </v-container>
+      </v-main>
+
+      <v-footer app border class="justify-center text-caption text-medium-emphasis py-2">ProxFly v1.1</v-footer>
+
+      <!-- ══ Диалог создания сервера (установка ОС) ══ -->
+      <v-dialog v-model="createDialog" max-width="560" persistent>
+        <v-card rounded="xl" class="pa-2">
+          <v-card-title>Новый сервер</v-card-title>
+          <v-card-text>
+            <div class="text-caption text-medium-emphasis mb-2">Операционная система</div>
+            <v-row dense class="mb-2">
+              <v-col v-for="os in osImages" :key="os.vmid" cols="6">
+                <v-card variant="outlined" rounded="lg" class="pa-3 os-pick"
+                  :class="{'os-selected': createForm.templateVmid === os.vmid}"
+                  @click="createForm.templateVmid = os.vmid" style="cursor:pointer">
+                  <div class="d-flex align-center">
+                    <v-icon class="mr-2" :color="createForm.templateVmid === os.vmid ? 'primary' : ''">{{ osImgIcon(os.name) }}</v-icon>
+                    <span class="font-weight-bold">{{ osPretty(os.name) }}</span>
+                  </div>
+                </v-card>
+              </v-col>
+            </v-row>
+            <div v-if="!osImages.length" class="text-medium-emphasis text-caption mb-2">Шаблоны ОС не найдены на кластере</div>
+            <v-text-field v-model="createForm.hostname" label="Имя сервера" variant="outlined" density="comfortable" class="mb-2"></v-text-field>
+            <v-row dense>
+              <v-col cols="4"><v-text-field v-model.number="createForm.cores" label="vCPU" type="number" variant="outlined" density="comfortable"></v-text-field></v-col>
+              <v-col cols="4"><v-text-field v-model.number="createForm.memory" label="RAM, МБ" type="number" variant="outlined" density="comfortable"></v-text-field></v-col>
+              <v-col cols="4"><v-text-field v-model.number="createForm.diskGb" label="Диск, ГБ" type="number" variant="outlined" density="comfortable"></v-text-field></v-col>
+            </v-row>
+            <v-text-field v-model="createForm.password" label="Пароль root (мин. 8)"
+              :type="createForm.show ? 'text' : 'password'" variant="outlined" density="comfortable"
+              :append-inner-icon="createForm.show ? 'mdi-eye-off' : 'mdi-eye'"
+              @click:append-inner="createForm.show = !createForm.show" class="mb-2"></v-text-field>
+            <v-textarea v-model="createForm.sshkeys" label="SSH-ключ (необязательно, для входа без пароля)"
+              placeholder="ssh-ed25519 AAAA..." variant="outlined" density="comfortable" rows="2" auto-grow class="mb-2"></v-textarea>
+            <div class="text-caption text-medium-emphasis mb-1">Сеть</div>
+            <v-btn-toggle v-model="createForm.netMode" mandatory density="comfortable" color="primary" class="mb-1" style="width:100%">
+              <v-btn value="ports" style="flex:1"><v-icon start>mdi-lan-connect</v-icon>Порты (общий IP)</v-btn>
+              <v-btn value="ip" style="flex:1"><v-icon start>mdi-ip-network</v-icon>Выделенный IP</v-btn>
+            </v-btn-toggle>
+            <div class="text-caption text-medium-emphasis mb-2">
+              {{ createForm.netMode === 'ip' ? 'Машине выдаётся целый публичный IP из пула (докупается у провайдера).' : 'Машине пробрасывается SSH-порт и 10 портов на общем IP.' }}
+            </div>
+            <v-select v-model="createForm.ownerUsername" :items="clientOptions" label="Владелец (клиент)"
+              variant="outlined" density="comfortable" clearable
+              hint="Кому выдать сервер. Пусто — только у админа." persistent-hint></v-select>
+            <v-alert v-if="createBusy" type="info" variant="tonal" density="compact" class="mt-2">
+              <v-progress-circular indeterminate size="16" width="2" class="mr-2"></v-progress-circular>
+              Клонирую шаблон и устанавливаю ОС — обычно 20–40 секунд…
+            </v-alert>
+          </v-card-text>
+          <v-card-actions>
+            <v-spacer></v-spacer>
+            <v-btn variant="text" :disabled="createBusy" @click="createDialog = false">Отмена</v-btn>
+            <v-btn color="primary" variant="flat" :loading="createBusy" @click="createServer">Создать и установить</v-btn>
+          </v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <!-- ══ Данные подключения после создания ══ -->
+      <v-dialog :model-value="!!createResult" @update:model-value="createResult = null" max-width="560">
+        <v-card rounded="xl" class="pa-2" v-if="createResult">
+          <v-card-title><v-icon color="success" class="mr-2">mdi-check-circle</v-icon>Сервер {{ createResult.name }} создан</v-card-title>
+          <v-card-text>
+            <v-alert type="success" variant="tonal" density="compact" class="mb-3">
+              ОС устанавливается (cloud-init), через ~30 сек сервер будет готов.
+            </v-alert>
+            <div class="text-caption text-medium-emphasis">Подключение по SSH</div>
+            <v-text-field :model-value="createResult.ssh" readonly variant="outlined" density="compact" class="mono mb-2"
+              append-inner-icon="mdi-content-copy" @click:append-inner="copyText(createResult.ssh)"></v-text-field>
+            <template v-if="createResult.net && createResult.net.mode === 'ports'">
+              <div class="text-caption text-medium-emphasis">Проброшенные порты (на IP {{ createResult.wan }})</div>
+              <div class="mono text-body-2">{{ createResult.net.port_base }}–{{ createResult.net.port_base + createResult.net.port_count - 1 }} → внутрь машины · SSH-порт {{ createResult.net.ssh_port }} → 22</div>
+            </template>
+            <template v-else-if="createResult.net && createResult.net.mode === 'ip'">
+              <div class="text-caption text-medium-emphasis">Выделенный IP</div>
+              <div class="mono text-body-2">{{ createResult.net.public_ip }} — все порты уходят на машину</div>
+            </template>
+          </v-card-text>
+          <v-card-actions><v-spacer></v-spacer><v-btn color="primary" variant="flat" @click="createResult = null">Понятно</v-btn></v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <!-- ══ Редактирование сервера (админ) ══ -->
+      <v-dialog v-model="editDialog" max-width="520" persistent>
+        <v-card rounded="xl" class="pa-2" v-if="editTarget">
+          <v-card-title>Редактировать — {{ editTarget.name }}</v-card-title>
+          <v-card-text>
+            <v-row dense>
+              <v-col cols="4"><v-text-field v-model.number="editForm.cores" label="vCPU" type="number" variant="outlined" density="comfortable"></v-text-field></v-col>
+              <v-col cols="4"><v-text-field v-model.number="editForm.memory" label="RAM, МБ" type="number" variant="outlined" density="comfortable"></v-text-field></v-col>
+              <v-col cols="4"><v-text-field v-model.number="editForm.diskGb" label="Диск, ГБ" type="number" variant="outlined" density="comfortable" hint="только увеличение" persistent-hint></v-text-field></v-col>
+            </v-row>
+            <v-select v-model="editForm.ownerUsername" :items="clientOptions" label="Владелец (клиент)"
+              variant="outlined" density="comfortable" clearable class="mt-2"></v-select>
+            <v-divider class="my-3"></v-divider>
+            <div class="text-caption text-medium-emphasis mb-1">Сеть и лимиты</div>
+            <v-row dense>
+              <v-col cols="6"><v-text-field v-model.number="editForm.net_rate" label="Скорость, Мбит/с" type="number" variant="outlined" density="comfortable" clearable hint="пусто — без лимита" persistent-hint></v-text-field></v-col>
+              <v-col cols="6"><v-text-field v-model.number="editForm.traffic_gb" label="Трафик, ГБ/мес" type="number" variant="outlined" density="comfortable" clearable hint="пусто — без лимита" persistent-hint></v-text-field></v-col>
+            </v-row>
+            <v-select v-model="editForm.over_action" :items="[{title:'При превышении: урезать скорость',value:'shape'},{title:'При превышении: заблокировать интернет',value:'block'},{title:'При превышении: приостановить сервер',value:'suspend'}]"
+              variant="outlined" density="comfortable" class="mt-2"></v-select>
+            <v-row dense>
+              <v-col cols="6"><v-text-field v-model.number="editForm.snap_limit" label="Лимит снимков" type="number" variant="outlined" density="comfortable"></v-text-field></v-col>
+              <v-col cols="6"><v-text-field v-model.number="editForm.backup_limit" label="Лимит бекапов" type="number" variant="outlined" density="comfortable"></v-text-field></v-col>
+            </v-row>
+            <v-alert type="info" variant="tonal" density="compact" class="mt-1">
+              Изменение vCPU/RAM применится после перезагрузки сервера.
+            </v-alert>
+          </v-card-text>
+          <v-card-actions>
+            <v-spacer></v-spacer>
+            <v-btn variant="text" :disabled="editBusy" @click="editDialog = false">Отмена</v-btn>
+            <v-btn color="primary" variant="flat" :loading="editBusy" @click="submitEdit">Сохранить</v-btn>
+          </v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <!-- ══ Назначение владельца (админ) ══ -->
+      <v-dialog v-model="assignDialog" max-width="440">
+        <v-card rounded="xl" class="pa-2" v-if="assignTarget">
+          <v-card-title>Назначить владельца — {{ assignTarget.name }}</v-card-title>
+          <v-card-text>
+            <div class="text-caption text-medium-emphasis mb-3">
+              Клиент увидит этот сервер в разделе «Мои серверы».
+            </div>
+            <v-select v-model="assignOwner" :items="clientOptions" label="Владелец (клиент)"
+              variant="outlined" density="comfortable" clearable hint="пусто — снять владельца" persistent-hint></v-select>
+          </v-card-text>
+          <v-card-actions>
+            <v-spacer></v-spacer>
+            <v-btn variant="text" @click="assignDialog = false">Отмена</v-btn>
+            <v-btn color="primary" variant="flat" @click="submitAssign">Назначить</v-btn>
+          </v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <!-- ══ Переустановка ОС (выбор ОС + пароль) ══ -->
+      <v-dialog v-model="reinstallDialog" max-width="560" persistent>
+        <v-card rounded="xl" class="pa-2" v-if="reinstallTarget">
+          <v-card-title>Переустановка ОС — {{ reinstallTarget.name }}</v-card-title>
+          <v-card-text>
+            <v-alert type="warning" variant="tonal" density="compact" class="mb-3">
+              Все данные сервера будут удалены. IP и порты сохранятся.
+            </v-alert>
+            <div class="text-caption text-medium-emphasis mb-1">Операционная система</div>
+            <v-row dense class="mb-2">
+              <v-col v-for="os in osImages" :key="os.vmid" cols="6">
+                <v-card variant="outlined" rounded="lg" class="pa-3" style="cursor:pointer"
+                  :class="{'os-selected': reinstallForm.templateVmid === os.vmid}"
+                  @click="reinstallForm.templateVmid = os.vmid">
+                  <div class="d-flex align-center">
+                    <v-icon class="mr-2" :color="reinstallForm.templateVmid === os.vmid ? 'primary' : ''">{{ osImgIcon(os.name) }}</v-icon>
+                    <span class="font-weight-bold">{{ osPretty(os.name) }}</span>
+                  </div>
+                </v-card>
+              </v-col>
+            </v-row>
+            <v-text-field v-model="reinstallForm.password" label="Новый пароль root (мин. 8)"
+              :type="reinstallForm.show ? 'text' : 'password'" variant="outlined" density="comfortable"
+              :append-inner-icon="reinstallForm.show ? 'mdi-eye-off' : 'mdi-eye'"
+              @click:append-inner="reinstallForm.show = !reinstallForm.show" class="mb-2"></v-text-field>
+            <v-textarea v-model="reinstallForm.sshkeys" label="SSH-ключ (необязательно)"
+              variant="outlined" density="comfortable" rows="2" auto-grow></v-textarea>
+            <v-alert v-if="reinstallBusy" type="info" variant="tonal" density="compact" class="mt-2">
+              <v-progress-circular indeterminate size="16" width="2" class="mr-2"></v-progress-circular>
+              Переустановка… обычно 30–60 секунд.
+            </v-alert>
+          </v-card-text>
+          <v-card-actions>
+            <v-spacer></v-spacer>
+            <v-btn variant="text" :disabled="reinstallBusy" @click="reinstallDialog = false">Отмена</v-btn>
+            <v-btn color="error" variant="flat" :loading="reinstallBusy" @click="submitReinstall">Переустановить</v-btn>
+          </v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <!-- ══ Данные подключения ══ -->
+      <v-dialog v-model="connDialog" max-width="520">
+        <v-card rounded="xl" class="pa-2" v-if="connInfo">
+          <v-card-title><v-icon color="primary" class="mr-2">mdi-lan-connect</v-icon>Данные подключения</v-card-title>
+          <v-card-text>
+            <div class="text-caption text-medium-emphasis">Подключение по SSH</div>
+            <v-text-field :model-value="connInfo.ssh" readonly variant="outlined" density="compact" class="mono mb-2"
+              append-inner-icon="mdi-content-copy" @click:append-inner="copyText(connInfo.ssh)"></v-text-field>
+            <template v-if="connInfo.net && connInfo.net.mode === 'ports'">
+              <div class="text-caption text-medium-emphasis">Проброшенные порты (на IP {{ connInfo.wan }})</div>
+              <div class="mono text-body-2 mb-2">{{ connInfo.net.port_base }}–{{ connInfo.net.port_base + connInfo.net.port_count - 1 }} → внутрь сервера · SSH-порт {{ connInfo.net.ssh_port }} → 22</div>
+            </template>
+            <template v-else-if="connInfo.net && connInfo.net.mode === 'ip'">
+              <div class="text-caption text-medium-emphasis">Выделенный IP</div>
+              <div class="mono text-body-2 mb-2">{{ connInfo.net.public_ip }} — все порты на сервер</div>
+            </template>
+            <div v-if="!connInfo.net" class="text-medium-emphasis text-body-2">Сеть ещё не назначена.</div>
+          </v-card-text>
+          <v-card-actions><v-spacer></v-spacer><v-btn color="primary" variant="flat" @click="connDialog = false">Закрыть</v-btn></v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <!-- ══ Быстрая смена пароля ══ -->
+      <v-dialog v-model="passwordDialog" max-width="480" persistent>
+        <v-card rounded="xl" class="pa-2" v-if="passwordTarget">
+          <v-card-title>Смена пароля — {{ passwordTarget.name }}</v-card-title>
+          <v-card-text>
+            <v-alert type="info" variant="tonal" density="compact" class="mb-3">
+              Мгновенная смена пароля запущенного сервера (через QEMU guest agent).
+            </v-alert>
+            <v-text-field v-model="passwordForm.username" label="Пользователь" variant="outlined" density="comfortable" class="mb-2"></v-text-field>
+            <v-text-field v-model="passwordForm.password" label="Новый пароль (мин. 8)"
+              :type="passwordForm.show ? 'text' : 'password'" variant="outlined" density="comfortable"
+              :append-inner-icon="passwordForm.show ? 'mdi-eye-off' : 'mdi-eye'"
+              @click:append-inner="passwordForm.show = !passwordForm.show"></v-text-field>
+          </v-card-text>
+          <v-card-actions>
+            <v-spacer></v-spacer>
+            <v-btn variant="text" :disabled="passwordBusy" @click="passwordDialog = false">Отмена</v-btn>
+            <v-btn variant="tonal" prepend-icon="mdi-dice-5" @click="passwordForm.password = genPass()">Сгенерировать</v-btn>
+            <v-btn color="primary" variant="flat" :loading="passwordBusy" @click="submitPassword">Сменить</v-btn>
+          </v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <!-- ══ Лимиты сервера (админ) ══ -->
+      <v-dialog v-model="limitsDialog" max-width="460">
+        <v-card rounded="xl" class="pa-2">
+          <v-card-title>Лимиты сервера</v-card-title>
+          <v-card-text>
+            <v-row dense>
+              <v-col cols="6"><v-text-field v-model.number="limitsForm.snap_limit" label="Максимум снимков" type="number"
+                variant="outlined" density="comfortable"></v-text-field></v-col>
+              <v-col cols="6"><v-text-field v-model.number="limitsForm.backup_limit" label="Максимум бекапов" type="number"
+                variant="outlined" density="comfortable"></v-text-field></v-col>
+            </v-row>
+            <v-divider class="my-2"></v-divider>
+            <div class="text-caption text-medium-emphasis mb-1">Сеть</div>
+            <v-text-field v-model.number="limitsForm.net_rate" label="Лимит скорости, Мбит/с (пусто — без лимита)" type="number"
+              variant="outlined" density="comfortable" class="mb-2" clearable></v-text-field>
+            <v-text-field v-model.number="limitsForm.traffic_gb" label="Квота трафика, ГБ/мес (пусто — без лимита)" type="number"
+              variant="outlined" density="comfortable" class="mb-2" clearable></v-text-field>
+            <v-select v-model="limitsForm.over_action" :items="[{title:'Урезать скорость (~1 Мбит)',value:'shape'},{title:'Заблокировать интернет (сервер работает)',value:'block'},{title:'Приостановить сервер',value:'suspend'}]"
+              label="При превышении квоты" variant="outlined" density="comfortable"></v-select>
+          </v-card-text>
+          <v-card-actions>
+            <v-spacer></v-spacer>
+            <v-btn variant="text" @click="limitsDialog = false">Отмена</v-btn>
+            <v-btn color="primary" variant="flat" @click="submitLimits">Сохранить</v-btn>
+          </v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <!-- ══ Диалог управления машиной ══ -->
+      <v-dialog v-model="vmDialog" max-width="860" scrollable>
+        <v-card rounded="xl" v-if="vmTarget">
+          <v-card-title class="d-flex align-center">
+            <v-icon class="mr-2" color="primary">{{ vmTarget.type === 'qemu' ? 'mdi-monitor' : 'mdi-package-variant' }}</v-icon>
+            {{ vmTarget.name }}
+            <span class="text-medium-emphasis ml-2 text-body-2">
+              #{{ vmTarget.vmid }} · {{ vmTarget.type === 'qemu' ? 'KVM' : 'LXC' }} · {{ vmTarget.node }}
+            </span>
+            <v-spacer></v-spacer>
+            <v-btn icon="mdi-close" variant="text" @click="vmDialog = false"></v-btn>
+          </v-card-title>
+
+          <v-tabs v-model="vmTab" color="primary" density="comfortable">
+            <v-tab value="monitor"><v-icon start>mdi-chart-line</v-icon>Мониторинг</v-tab>
+            <v-tab value="snapshots"><v-icon start>mdi-camera</v-icon>Снимки</v-tab>
+            <v-tab value="backups"><v-icon start>mdi-archive</v-icon>Бекапы</v-tab>
+            <v-tab value="rescue" v-if="vmTarget.type === 'qemu' && isAdmin"><v-icon start>mdi-lifebuoy</v-icon>Rescue</v-tab>
+          </v-tabs>
+          <v-divider></v-divider>
+
+          <v-card-text style="min-height:340px">
+            <!-- Мониторинг -->
+            <template v-if="vmTab === 'monitor'">
+              <div v-if="vmStats && vmStats.current">
+                <v-row dense class="mb-3">
+                  <v-col cols="6" sm="3">
+                    <v-card variant="tonal" rounded="lg" class="pa-3">
+                      <div class="text-caption text-medium-emphasis">Статус</div>
+                      <div class="text-h6">{{ statusRu(vmStats.current.status) }}</div>
+                    </v-card>
+                  </v-col>
+                  <v-col cols="6" sm="3">
+                    <v-card variant="tonal" rounded="lg" class="pa-3">
+                      <div class="text-caption text-medium-emphasis">CPU ({{ vmStats.current.maxcpu }} vCPU)</div>
+                      <div class="text-h6">{{ Math.round((vmStats.current.cpu || 0) * 100) }}%</div>
+                    </v-card>
+                  </v-col>
+                  <v-col cols="6" sm="3">
+                    <v-card variant="tonal" rounded="lg" class="pa-3">
+                      <div class="text-caption text-medium-emphasis">RAM</div>
+                      <div class="text-h6">{{ fmtBytes(vmStats.current.mem) }}</div>
+                      <div class="text-caption text-medium-emphasis">из {{ fmtBytes(vmStats.current.maxmem) }}</div>
+                    </v-card>
+                  </v-col>
+                  <v-col cols="6" sm="3">
+                    <v-card variant="tonal" rounded="lg" class="pa-3">
+                      <div class="text-caption text-medium-emphasis">Диск / Аптайм</div>
+                      <div class="text-h6">{{ fmtBytes(vmStats.current.disk) }}</div>
+                      <div class="text-caption text-medium-emphasis">{{ fmtUptime(vmStats.current.uptime) }}</div>
+                    </v-card>
+                  </v-col>
+                </v-row>
+                <v-card v-if="vmLimits" variant="tonal" rounded="lg" class="pa-3 mb-3">
+                  <div class="d-flex align-center mb-1">
+                    <v-icon size="18" class="mr-2">mdi-speedometer</v-icon>
+                    <span class="text-body-2">Скорость: {{ vmLimits.net_rate ? vmLimits.net_rate + ' Мбит/с' : 'без лимита' }}</span>
+                    <v-spacer></v-spacer>
+                    <span class="text-body-2">Трафик: {{ vmLimits.traffic_used_gb || 0 }}<span v-if="vmLimits.traffic_gb"> из {{ vmLimits.traffic_gb }}</span> ГБ<span v-if="!vmLimits.traffic_gb"> (без лимита)</span></span>
+                  </div>
+                  <v-progress-linear v-if="vmLimits.traffic_gb"
+                    :model-value="Math.min(100, (vmLimits.traffic_used_gb || 0) / vmLimits.traffic_gb * 100)"
+                    :color="(vmLimits.traffic_used_gb || 0) >= vmLimits.traffic_gb ? 'error' : 'primary'" height="6" rounded></v-progress-linear>
+                </v-card>
+                <div class="d-flex align-center mb-3 flex-wrap ga-2">
+                  <span class="text-medium-emphasis text-body-2">История нагрузки</span>
+                  <v-icon size="14" color="success" title="Обновляется в реальном времени">mdi-circle</v-icon>
+                  <v-spacer></v-spacer>
+                  <v-btn-toggle v-model="statsTimeframe" mandatory density="compact" variant="outlined" @update:model-value="loadStats">
+                    <v-btn value="hour" size="small">Час</v-btn>
+                    <v-btn value="day" size="small">День</v-btn>
+                    <v-btn value="week" size="small">Неделя</v-btn>
+                    <v-btn value="month" size="small">Месяц</v-btn>
+                    <v-btn value="year" size="small">Год</v-btn>
+                  </v-btn-toggle>
+                </div>
+                <div class="mb-1 text-caption text-medium-emphasis">Загрузка CPU</div>
+                <div ref="cpuChart" class="chart-box mb-4"></div>
+                <div class="mb-1 text-caption text-medium-emphasis">Оперативная память</div>
+                <div ref="memChart" class="chart-box mb-4"></div>
+                <div class="mb-1 text-caption text-medium-emphasis">Сеть (вход / выход)</div>
+                <div ref="netChart" class="chart-box"></div>
+              </div>
+              <div v-else class="text-center text-medium-emphasis py-8">Нет данных статистики (сервер выключен?)</div>
+            </template>
+
+            <!-- Снимки -->
+            <template v-if="vmTab === 'snapshots'">
+              <div v-if="vmLimits" class="d-flex align-center mb-2">
+                <v-chip size="small" variant="tonal" :color="vmLimits.snap_used >= vmLimits.snap_limit ? 'warning' : 'primary'">
+                  Снимков: {{ vmLimits.snap_used }} из {{ vmLimits.snap_limit }}
+                </v-chip>
+                <v-spacer></v-spacer>
+                <v-btn v-if="isAdmin" size="x-small" variant="text" @click="openLimitsDialog">изменить лимит</v-btn>
+              </div>
+              <div class="d-flex ga-2 mb-4">
+                <v-text-field v-model="snapForm.name" label="Имя снимка (латиница)" placeholder="before-update"
+                  variant="outlined" density="compact" hide-details style="max-width:260px"></v-text-field>
+                <v-text-field v-model="snapForm.description" label="Описание" variant="outlined"
+                  density="compact" hide-details class="flex-grow-1"></v-text-field>
+                <v-btn color="primary" prepend-icon="mdi-camera-plus" :loading="vmBusy"
+                  :disabled="!isAdmin && vmLimits && vmLimits.snap_used >= vmLimits.snap_limit"
+                  @click="createSnap">Создать</v-btn>
+              </div>
+              <v-list v-if="snapshots.length" density="comfortable" class="rounded-lg" style="background:rgba(255,255,255,.03)">
+                <v-list-item v-for="s in snapshots" :key="s.name" :title="s.name"
+                  :subtitle="(s.description || '') + (s.snaptime ? ' · ' + new Date(s.snaptime * 1000).toLocaleString('ru-RU') : '')">
+                  <template #prepend><v-icon color="primary">mdi-camera</v-icon></template>
+                  <template #append>
+                    <v-btn size="small" variant="tonal" color="warning" class="mr-2"
+                      prepend-icon="mdi-backup-restore" :loading="vmBusy"
+                      @click="rollbackSnap(s)">Откатить</v-btn>
+                    <v-btn size="small" variant="tonal" color="error" icon="mdi-delete"
+                      :loading="vmBusy" @click="deleteSnap(s)"></v-btn>
+                  </template>
+                </v-list-item>
+              </v-list>
+              <div v-else class="text-center text-medium-emphasis py-8">Снимков пока нет</div>
+            </template>
+
+            <!-- Бекапы -->
+            <template v-if="vmTab === 'backups'">
+              <div v-if="vmLimits" class="d-flex align-center mb-2">
+                <v-chip size="small" variant="tonal" :color="vmLimits.backup_used >= vmLimits.backup_limit ? 'warning' : 'primary'">
+                  Бекапов: {{ vmLimits.backup_used }} из {{ vmLimits.backup_limit }}
+                </v-chip>
+                <v-spacer></v-spacer>
+                <v-btn v-if="isAdmin" size="x-small" variant="text" @click="openLimitsDialog">изменить лимит</v-btn>
+              </div>
+              <div class="d-flex ga-2 mb-4 align-center">
+                <v-select v-model="backupStorage" :items="backupStorageItems" label="Хранилище"
+                  variant="outlined" density="compact" hide-details style="max-width:280px"></v-select>
+                <v-btn color="primary" prepend-icon="mdi-archive-plus" :loading="vmBusy"
+                  :disabled="!isAdmin && vmLimits && vmLimits.backup_used >= vmLimits.backup_limit"
+                  @click="createBk">Создать бекап</v-btn>
+                <span v-if="vmTaskRunning" class="text-medium-emphasis text-body-2">
+                  <v-progress-circular indeterminate size="16" width="2" class="mr-1"></v-progress-circular>
+                  выполняется задача…
+                </span>
+              </div>
+              <v-list v-if="backups.length" density="comfortable" class="rounded-lg" style="background:rgba(255,255,255,.03)">
+                <v-list-item v-for="b in backups" :key="b.volid"
+                  :title="(b.volid || '').split('/').pop()"
+                  :subtitle="fmtBytes(b.size) + ' · ' + b.storage + (b.ctime ? ' · ' + new Date(b.ctime * 1000).toLocaleString('ru-RU') : '')">
+                  <template #prepend><v-icon color="secondary">mdi-archive</v-icon></template>
+                  <template #append>
+                    <v-btn size="small" variant="tonal" color="warning" prepend-icon="mdi-backup-restore" class="mr-2"
+                      :loading="vmBusy" @click="restoreBk(b)">Восстановить</v-btn>
+                    <v-btn size="small" variant="tonal" color="error" icon="mdi-delete"
+                      :loading="vmBusy" @click="deleteBk(b)"></v-btn>
+                  </template>
+                </v-list-item>
+              </v-list>
+              <div v-else class="text-center text-medium-emphasis py-8">Бекапов пока нет</div>
+            </template>
+
+            <!-- Rescue -->
+            <template v-if="vmTab === 'rescue'">
+              <v-alert :type="rescueActive ? 'warning' : 'info'" variant="tonal" density="compact" class="mb-4">
+                {{ rescueActive
+                  ? 'Машина в режиме восстановления: загружена со спасательного ISO.'
+                  : 'Rescue-режим перезагрузит машину со спасательного ISO — для восстановления доступа, исправления ФС и т.п. Данные на диске не изменяются.' }}
+              </v-alert>
+              <v-btn v-if="!rescueActive" color="warning" prepend-icon="mdi-lifebuoy" :loading="vmBusy"
+                @click="toggleRescue(true)">Включить rescue</v-btn>
+              <template v-else>
+                <v-btn color="primary" prepend-icon="mdi-restart" :loading="vmBusy"
+                  @click="toggleRescue(false)">Выйти из rescue (обычная загрузка)</v-btn>
+                <v-btn variant="tonal" class="ml-2" prepend-icon="mdi-console" @click="openConsole(vmTarget)">
+                  Открыть консоль
+                </v-btn>
+              </template>
+            </template>
+
+          </v-card-text>
+        </v-card>
+      </v-dialog>
+
+
+      <!-- ── Диалог блокировки ── -->
+      <v-dialog v-model="suspendDialog" max-width="480">
+        <v-card rounded="xl" class="pa-2">
+          <v-card-title>Заблокировать машину #{{ suspendTarget?.vmid }}?</v-card-title>
+          <v-card-text>
+            <p class="text-medium-emphasis mb-4">Машина будет остановлена, клиент не сможет её запустить.</p>
+            <v-text-field v-model="suspendReason" label="Причина" variant="outlined" density="comfortable"></v-text-field>
+          </v-card-text>
+          <v-card-actions>
+            <v-spacer></v-spacer>
+            <v-btn variant="text" @click="suspendDialog = false">Отмена</v-btn>
+            <v-btn color="error" variant="flat" prepend-icon="mdi-lock" @click="suspend">Заблокировать</v-btn>
+          </v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <!-- ── Диалог пользователя ── -->
+      <v-dialog v-model="userDialog" max-width="520">
+        <v-card rounded="xl" class="pa-2">
+          <v-card-title>{{ userForm.isNew ? 'Новый пользователь' : 'Изменить: ' + userForm.username }}</v-card-title>
+          <v-card-text>
+            <v-text-field v-if="userForm.isNew" v-model="userForm.username" label="Логин"
+              variant="outlined" density="comfortable" class="mb-2"></v-text-field>
+            <v-text-field v-model="userForm.password"
+              :label="userForm.isNew ? 'Пароль' : 'Новый пароль (пусто — не менять)'"
+              type="password" variant="outlined" density="comfortable" class="mb-2"></v-text-field>
+            <v-select v-model="userForm.role" :items="roleItems" label="Роль"
+              variant="outlined" density="comfortable" class="mb-2"></v-select>
+            <v-text-field v-model="userForm.vms" label="Машины — VMID через запятую"
+              placeholder="100, 101" variant="outlined" density="comfortable"></v-text-field>
+          </v-card-text>
+          <v-card-actions>
+            <v-spacer></v-spacer>
+            <v-btn variant="text" @click="userDialog = false">Отмена</v-btn>
+            <v-btn color="primary" variant="flat" @click="saveUser">Сохранить</v-btn>
+          </v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <!-- ── Диалог создания ключа ── -->
+      <v-dialog v-model="keyDialog" max-width="480">
+        <v-card rounded="xl" class="pa-2">
+          <v-card-title>Новый API-ключ</v-card-title>
+          <v-card-text>
+            <v-text-field v-model="keyName" label="Название (например, «WHMCS»)"
+              variant="outlined" density="comfortable" @keyup.enter="createKey"></v-text-field>
+          </v-card-text>
+          <v-card-actions>
+            <v-spacer></v-spacer>
+            <v-btn variant="text" @click="keyDialog = false">Отмена</v-btn>
+            <v-btn color="primary" variant="flat" @click="createKey">Создать</v-btn>
+          </v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <!-- ── Показ созданного ключа ── -->
+      <v-dialog v-model="keyShowDialog" max-width="560" persistent>
+        <v-card rounded="xl" class="pa-2">
+          <v-card-title>Ключ создан</v-card-title>
+          <v-card-text>
+            <v-alert type="warning" variant="tonal" density="compact" class="mb-4">
+              Скопируйте ключ сейчас — он показывается только один раз.
+            </v-alert>
+            <v-text-field :model-value="createdKey" readonly variant="outlined" class="mono"
+              append-inner-icon="mdi-content-copy" @click:append-inner="copyKey"></v-text-field>
+          </v-card-text>
+          <v-card-actions>
+            <v-spacer></v-spacer>
+            <v-btn color="primary" variant="flat" @click="keyShowDialog = false">Готово</v-btn>
+          </v-card-actions>
+        </v-card>
+      </v-dialog>
+
+      <!-- ── Диалог подтверждения ── -->
+      <v-dialog v-model="confirmDialog" max-width="440">
+        <v-card rounded="xl" class="pa-2">
+          <v-card-title>Подтверждение</v-card-title>
+          <v-card-text>{{ confirmText }}</v-card-text>
+          <v-card-actions>
+            <v-spacer></v-spacer>
+            <v-btn variant="text" @click="confirmDialog = false">Отмена</v-btn>
+            <v-btn color="error" variant="flat" @click="confirmYes">Да</v-btn>
+          </v-card-actions>
+        </v-card>
+      </v-dialog>
+    </template>
+
+    <!-- ── Уведомления ── -->
+    <v-snackbar v-model="snack.show" :color="snack.color" timeout="4000" location="bottom right">
+      {{ snack.text }}
+    </v-snackbar>
+
+  </v-app>
+</div>
+
+<script src="/vendor/js/vue.global.prod.js"></script>
+<script src="/vendor/js/vuetify.min.js"></script>
+<script src="/vendor/js/uPlot.iife.min.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
