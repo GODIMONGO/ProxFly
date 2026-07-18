@@ -5,3 +5,7 @@ node_modules/
 *.log
 .DS_Store
 .claude/
+
+# локальные заметки, в репозиторий не идут
+CLAUDE.md
+CODE_REVIEW.md

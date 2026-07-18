@@ -44,6 +44,7 @@ async function api(method, url, body) {
   if (!res.ok) {
     const err = new Error(data.error || `HTTP ${res.status}`);
     err.status = res.status;
+    err.data = data; // доп. поля ответа (например, twofa_required)
     throw err;
   }
   return data;
@@ -53,6 +54,7 @@ const TITLES = {
   guests: 'Мои серверы', servers: 'Серверы', server: 'Сервер',
   tasks: 'Задачи', users: 'Пользователи', apikeys: 'API-ключи',
   templates: 'Шаблоны ОС', audit: 'Журнал', ippool: 'IP-адреса',
+  profile: 'Профиль и безопасность',
 };
 
 createApp({
@@ -71,9 +73,19 @@ createApp({
     serverConn: null,
     serverTab: 'info',
 
-    loginForm: { username: '', password: '', password2: '' },
+    loginForm: { username: '', password: '', password2: '', code: '' },
     loginError: '',
     loginBusy: false,
+    loginTwofa: false,     // показан шаг ввода кода подтверждения
+    loginRecovery: false,  // вместо кода из приложения вводят резервный код
+
+    // Двухфакторная авторизация в профиле
+    twofa: null,               // { enabled, pending, recoveryLeft }
+    twofaBusy: false,
+    twofaSetup: null,          // { secret, otpauth } — ждёт подтверждения кодом
+    twofaCode: '',
+    twofaDisableCode: '',
+    twofaRecoveryCodes: null,  // выданные коды: показываем один раз
 
     // Создание сервера (установка ОС)
     createDialog: false,
@@ -151,6 +163,8 @@ createApp({
     tplForm: { name: '', type: 'qemu', archive: '', note: '' },
     archives: [],
     isos: [],
+    // Windows-машины, где фоновая установка пароля Administrator провалилась
+    winFailed: [],
     settings: { rescue_iso: '', vds_storage: 'vds', vds_format: 'auto' },
     auditLog: [],
     ipPool: [],
@@ -162,6 +176,24 @@ createApp({
 
   computed: {
     isAdmin() { return this.user && this.user.role === 'admin'; },
+    // QR со ссылкой otpauth:// для приложения-аутентификатора.
+    // Уровень коррекции M и светлое поле в 4 модуля — без quiet zone сканеры часто не читают.
+    // Возвращает { src, px }: px подбирается так, чтобы модуль занимал целое число
+    // пикселей (иначе при масштабировании соседние модули «слипаются»), а сам код
+    // выходил примерно 280 px — этого хватает, чтобы навести телефон на экран.
+    twofaQr() {
+      if (!this.twofaSetup || !this.twofaSetup.otpauth) return null;
+      const url = this.twofaSetup.otpauth;
+      const border = 4;
+      try {
+        const dim = QR.encode(url, { ec: 'M' }).size + border * 2;
+        const scale = Math.max(4, Math.round(280 / dim));
+        return { src: QR.toDataUrl(url, { ec: 'M', border, scale }), px: dim * scale };
+      } catch (e) {
+        console.error('Не удалось построить QR', e);
+        return null; // не страшно: ниже остаётся секрет для ручного ввода
+      }
+    },
     pageTitle() {
       if (this.route === 'server' && this.currentServer) return this.currentServer.name;
       return TITLES[this.route] || 'ProxFly';
@@ -170,10 +202,11 @@ createApp({
     currentServer() {
       return (this.guests || []).find((g) => g.vmid === this.serverVmid) || null;
     },
-    // Основной пункт — «Мои серверы» (виден всем)
+    // Основные пункты — видны всем
     navMain() {
       return [
         { route: 'guests', title: 'Мои серверы', icon: 'mdi-server' },
+        { route: 'profile', title: 'Профиль', icon: 'mdi-account-cog' },
       ];
     },
     // Админские разделы — в отдельном подменю «Админка»
@@ -236,6 +269,7 @@ createApp({
       return [
         { title: 'Пользователь', key: 'username' },
         { title: 'Роль', key: 'role' },
+        { title: '2FA', key: 'totpEnabled' },
         { title: 'Машины (VMID)', key: 'vms', sortable: false },
         { title: 'Создан', key: 'createdAt' },
         { title: '', key: 'actions', sortable: false, align: 'end' },
@@ -418,16 +452,23 @@ createApp({
       await this.guarded(async () => {
         const r = await api('GET', `/api/vms/${item.vmid}/network`);
         const net = r.net;
+        const isWin = !!(net && net.os === 'windows');
         const info = net
-          ? (net.mode === 'ip' ? { mode: 'ip', public_ip: net.public_ip } : { mode: 'ports', ssh_port: net.ssh_port, port_base: net.port_base, port_count: net.port_count })
+          ? (net.mode === 'ip'
+            ? { mode: 'ip', public_ip: net.public_ip, os: net.os }
+            : { mode: 'ports', ssh_port: net.ssh_port, port_base: net.port_base, port_count: net.port_count, rdp_port: net.rdp_port, os: net.os })
           : null;
-        const ssh = !info ? '—' : (info.mode === 'ip' ? `ssh root@${info.public_ip}` : `ssh root@${r.wan} -p ${info.ssh_port}`);
-        this.connInfo = { ssh, net: info, wan: r.wan };
+        let ssh;
+        if (!info) ssh = '—';
+        else if (isWin) ssh = info.mode === 'ip' ? `RDP ${info.public_ip} · Administrator` : `RDP ${r.wan}:${info.rdp_port} · Administrator`;
+        else ssh = info.mode === 'ip' ? `ssh root@${info.public_ip}` : `ssh root@${r.wan} -p ${info.ssh_port}`;
+        this.connInfo = { ssh, net: info, wan: r.wan, isWin, winSetup: r.winSetup || null };
       });
     },
     openPasswordDialog(item) {
       // на странице Windows-сервера по умолчанию пользователь Administrator
-      const win = this.serverConn && this.serverConn.isWin && this.currentServer && this.currentServer.vmid === item.vmid;
+      const win = !!(this.serverConn && this.serverConn.isWin && this.currentServer && this.currentServer.vmid === item.vmid)
+        || !!(this.connInfo && this.connInfo.isWin && this.connInfo.net);
       this.passwordTarget = item;
       this.passwordForm = { username: win ? 'Administrator' : 'root', password: this.genPass(), show: true };
       this.passwordDialog = true;
@@ -609,20 +650,44 @@ createApp({
       this.loginError = '';
       this.loginBusy = true;
       try {
-        const { username, password, password2 } = this.loginForm;
+        const { username, password, password2, code } = this.loginForm;
         if (this.needsSetup) {
           if (password !== password2) throw new Error('Пароли не совпадают');
           await api('POST', '/api/setup', { username, password });
           this.needsSetup = false;
         }
-        const { user } = await api('POST', '/api/login', { username, password });
-        this.loginForm = { username: '', password: '', password2: '' };
+        const payload = { username, password };
+        // Второй шаг: код из приложения либо резервный код
+        if (this.loginTwofa && (code || '').trim()) {
+          if (this.loginRecovery) payload.recovery = code.trim();
+          else payload.code = code.trim();
+        }
+        const { user } = await api('POST', '/api/login', payload);
+        this.resetLoginForm();
         this.enter(user);
       } catch (err) {
-        this.loginError = err.message;
+        const needsCode = !!(err.data && err.data.twofa_required);
+        if (needsCode && !this.loginTwofa) {
+          // пароль верный, но нужен второй фактор — переходим ко второму шагу молча
+          this.loginTwofa = true;
+          this.loginForm.code = '';
+        } else {
+          this.loginError = err.message;
+          if (needsCode) this.loginForm.code = '';
+        }
       } finally {
         this.loginBusy = false;
       }
+    },
+    resetLoginForm() {
+      this.loginForm = { username: '', password: '', password2: '', code: '' };
+      this.loginTwofa = false;
+      this.loginRecovery = false;
+      this.loginError = '';
+    },
+    // «Назад» со второго шага — вернуться к вводу логина и пароля
+    cancelTwofaLogin() {
+      this.resetLoginForm();
     },
     enter(user) {
       this.user = user;
@@ -640,6 +705,12 @@ createApp({
       this.stopServerMonitor();
       this.destroyServerCharts();
       this.user = null;
+      this.resetLoginForm();
+      this.twofa = null;
+      this.twofaSetup = null;
+      this.twofaRecoveryCodes = null;
+      this.twofaCode = '';
+      this.twofaDisableCode = '';
     },
 
     /* ── Навигация и данные ── */
@@ -647,8 +718,8 @@ createApp({
       const parts = String(raw || '').split('/');
       let routeName = parts[0];
       if (!TITLES[routeName]) routeName = 'guests';
-      // клиенту доступны только «Мои серверы» и страница его сервера
-      if (!this.isAdmin && routeName !== 'guests' && routeName !== 'server') routeName = 'guests';
+      // клиенту доступны только «Мои серверы», профиль и страница его сервера
+      if (!this.isAdmin && !['guests', 'server', 'profile'].includes(routeName)) routeName = 'guests';
       if (routeName === 'server') {
         const id = Number(parts[1]);
         if (id) this.serverVmid = id;
@@ -727,7 +798,10 @@ createApp({
         const r = await api('GET', `/api/vms/${this.serverVmid}/network`);
         const net = r.net;
         let ipv4 = null; let port = null; let mode = null; let rdpPort = null;
-        const isWin = !!(net && net.rdp_port);
+        // Тип ОС берём из vm_net (пишется при провижине). По наличию rdp_port судить
+        // нельзя: у Windows с ВЫДЕЛЕННЫМ IP порт RDP не пробрасывается вовсе, и такой
+        // машине панель показывала строку `ssh root@…`, которой там неоткуда взяться.
+        const isWin = !!(net && net.os === 'windows');
         if (net) {
           mode = net.mode;
           if (net.mode === 'ip') { ipv4 = net.public_ip; } else { ipv4 = r.wan; port = net.ssh_port; rdpPort = net.rdp_port; }
@@ -736,7 +810,12 @@ createApp({
         if (!net) ssh = '—';
         else if (isWin) ssh = mode === 'ip' ? `RDP ${ipv4} · Administrator` : `RDP ${ipv4}:${rdpPort} · Administrator`;
         else ssh = mode === 'ip' ? `ssh root@${ipv4}` : `ssh root@${ipv4} -p ${port}`;
-        this.serverConn = { ssh, ipv4, port, rdpPort, mode, isWin, user: isWin ? 'Administrator' : 'root', wan: r.wan };
+        this.serverConn = {
+          ssh, ipv4, port, rdpPort, mode, isWin,
+          user: isWin ? 'Administrator' : 'root', wan: r.wan,
+          // pending/failed установки пароля Administrator — показываем прямо в карточке
+          winSetup: r.winSetup || null,
+        };
       }, true);
     },
     renderServerCharts() {
@@ -828,19 +907,24 @@ createApp({
           case 'users':
             this.users = await api('GET', '/api/users');
             break;
+          case 'profile':
+            this.twofa = await api('GET', '/api/2fa/status');
+            break;
           case 'apikeys':
             this.apiKeys = await api('GET', '/api/apikeys');
             break;
           case 'templates': {
-            // Кластерные шаблоны ОС (Ubuntu/Debian) + доступные ISO для Rescue
-            const [osImages, isos, settings] = await Promise.all([
+            // Кластерные шаблоны ОС (Ubuntu/Debian/Windows) + ISO для Rescue
+            const [osImages, isos, settings, winFailed] = await Promise.all([
               api('GET', '/api/os-images'),
               api('GET', '/api/pve/isos'),
               api('GET', '/api/settings'),
+              api('GET', '/api/winsetup/failed').catch(() => []),
             ]);
             this.osImages = osImages;
             this.isos = isos;
             this.settings = settings;
+            this.winFailed = winFailed;
             break;
           }
           case 'audit':
@@ -1152,6 +1236,29 @@ createApp({
     },
 
     /* ── Шаблоны ОС (админ) ── */
+
+    // Откуда взялся тип ОС шаблона — админу важно отличать «задано вручную» от догадки
+    osSourceLabel(src) {
+      return { manual: 'задано вручную', ostype: 'по ostype', name: 'по имени', default: 'по умолчанию' }[src] || src || '';
+    },
+    // Догадка по имени/умолчанию ненадёжна: подсвечиваем, чтобы админ подтвердил тип
+    osSourceWeak(os) {
+      return os.osSource === 'name' || os.osSource === 'default';
+    },
+    /**
+     * Задать тип ОС шаблона. От него зависит ВЕСЬ провижин: Windows получает
+     * Administrator + проброс RDP + пароль через guest agent, Linux — root + SSH +
+     * vendor-сниппет cloud-init. Неверный тип = неработающая машина у клиента.
+     */
+    async setTemplateOs(os, value) {
+      await this.guarded(async () => {
+        await api('PUT', `/api/os-images/${os.vmid}/os`, { os: value || '' });
+        this.toast(value
+          ? `Шаблон #${os.vmid}: тип ОС — ${value === 'windows' ? 'Windows' : 'Linux'}`
+          : `Шаблон #${os.vmid}: вернулось автоопределение`, 'success');
+        this.loadRoute(true);
+      });
+    },
     openTplDialog() {
       this.tplForm = { name: '', type: 'qemu', archive: '', note: '' };
       this.tplDialog = true;
@@ -1182,6 +1289,66 @@ createApp({
         });
         this.toast('Настройки сохранены', 'success');
       });
+    },
+
+    /* ── Двухфакторная авторизация (профиль) ── */
+    // Шаг 1: получить секрет. 2FA включится только после подтверждения кодом.
+    async startTwofa() {
+      this.twofaCode = '';
+      this.twofaRecoveryCodes = null;
+      this.twofaBusy = true;
+      await this.guarded(async () => {
+        this.twofaSetup = await api('POST', '/api/2fa/setup');
+      });
+      this.twofaBusy = false;
+    },
+    cancelTwofa() {
+      this.twofaSetup = null;
+      this.twofaCode = '';
+    },
+    // Шаг 2: подтвердить код и получить резервные коды
+    async confirmTwofa() {
+      const code = (this.twofaCode || '').trim();
+      if (!/^\d{6}$/.test(code)) return this.toast('Введите 6 цифр из приложения', 'error');
+      this.twofaBusy = true;
+      await this.guarded(async () => {
+        const res = await api('POST', '/api/2fa/enable', { code });
+        this.twofaSetup = null;
+        this.twofaCode = '';
+        this.twofaRecoveryCodes = res.recovery;
+        this.toast('Двухфакторная авторизация включена', 'success');
+        await this.loadRoute(true);
+      });
+      this.twofaBusy = false;
+    },
+    // Выключение: 6 цифр — код из приложения, иначе считаем резервным кодом
+    async disableTwofa() {
+      const raw = (this.twofaDisableCode || '').trim();
+      if (!raw) return this.toast('Введите код из приложения или резервный код', 'error');
+      const payload = /^\d{6}$/.test(raw) ? { code: raw } : { recovery: raw };
+      this.twofaBusy = true;
+      await this.guarded(async () => {
+        await api('POST', '/api/2fa/disable', payload);
+        this.twofaDisableCode = '';
+        this.twofaRecoveryCodes = null;
+        this.toast('Двухфакторная авторизация выключена', 'success');
+        await this.loadRoute(true);
+      });
+      this.twofaBusy = false;
+    },
+    copyRecoveryCodes() {
+      this.copyText((this.twofaRecoveryCodes || []).join('\n'));
+    },
+    // Админ: снять 2FA клиенту, потерявшему телефон
+    resetUserTwofa(u) {
+      this.confirmText = `Сбросить двухфакторную авторизацию у «${u.username}»? ` +
+        'После этого вход будет только по паролю, пока клиент не включит 2FA заново.';
+      this.confirmAction = () => this.guarded(async () => {
+        await api('POST', `/api/users/${encodeURIComponent(u.username)}/2fa/reset`);
+        this.toast(`2FA у ${u.username} сброшена`, 'success');
+        this.loadRoute(true);
+      });
+      this.confirmDialog = true;
     },
 
     /* ── Пользователи ── */

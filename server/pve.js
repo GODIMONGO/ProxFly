@@ -298,20 +298,45 @@ async function listIsos() {
 
 /* ── Провижининг из cloud-init шаблона (создание сервера) ── */
 
-/** Шаблоны кластера (VM с флагом template) — доступные ОС для установки. */
+/**
+ * Автоопределение типа ОС шаблона. Источники по убыванию надёжности:
+ *   'ostype' — ostype в конфиге ВМ (win10/win11/win2k22/… → windows). Это то, что
+ *              реально влияет на подсовываемые Proxmox дефолты (в т.ч. citype),
+ *              но на самосборных шаблонах его часто забывают выставить;
+ *   'name'   — подстрока в имени шаблона. Ненадёжно (шаблон «win-test-linux»),
+ *              используется только когда ostype пуст или равен дефолтному 'other';
+ *   'default'— ничего не известно → linux.
+ * Итог всегда можно переопределить вручную (store.template_os, см. server/app.js).
+ */
+function detectTemplateOs(ostype, name) {
+  if (/^win/i.test(ostype || '')) return { os: 'windows', osSource: 'ostype' };
+  // l24/l26/solaris/… — заведомо не Windows
+  if (ostype && ostype !== 'other') return { os: 'linux', osSource: 'ostype' };
+  if (/(^|[^a-z])(win|windows)([^a-z]|$)/i.test(name || '')) return { os: 'windows', osSource: 'name' };
+  return { os: 'linux', osSource: ostype ? 'name' : 'default' };
+}
+
+/**
+ * Шаблоны кластера (VM с флагом template) — доступные ОС для установки.
+ * `os` здесь — только ДОГАДКА; финальное значение считает server/app.js с учётом
+ * ручного переопределения админом. `ostype`/`osSource` отдаём наружу, чтобы в UI
+ * было видно, откуда взялся тип, и админ мог поправить неверный.
+ */
 async function listTemplates() {
   const res = await pve('GET', '/cluster/resources', { type: 'vm' });
   const tpls = res.filter((r) => r.template);
   return Promise.all(tpls.map(async (r) => {
-    // ОС определяем по ostype конфига (win* → windows), иначе linux
-    let os = 'linux';
+    const name = r.name || String(r.vmid);
+    let ostype = null;
     if (r.type === 'qemu') {
       try {
         const cfg = await pve('GET', `/nodes/${r.node}/qemu/${r.vmid}/config`);
-        if (/^win/i.test(cfg.ostype || '')) os = 'windows';
-      } catch { /* ostype недоступен — считаем linux */ }
+        ostype = cfg.ostype || null;
+      } catch { /* конфиг недоступен — останемся на определении по имени */ }
     }
-    return { vmid: r.vmid, name: r.name || String(r.vmid), node: r.node, type: r.type, os };
+    // LXC Windows не бывает — не гадаем по имени вообще
+    const det = r.type === 'qemu' ? detectTemplateOs(ostype, name) : { os: 'linux', osSource: 'default' };
+    return { vmid: r.vmid, name, node: r.node, type: r.type, ostype, os: det.os, osSource: det.osSource };
   }));
 }
 
@@ -343,14 +368,28 @@ function cloneTemplate({ node, sourceVmid, newVmid, name, type, storage, format 
 }
 
 /** cloud-init: ресурсы, пользователь/пароль, SSH-ключ, статический IP, DNS. */
-function configureVm({ node, vmid, type, cores, memory, ciuser, cipassword, sshkeys, ip, gw }) {
+function configureVm({ node, vmid, type, cores, memory, ciuser, cipassword, sshkeys, ip, gw, vendorSnippet, os }) {
   const p = { cores, memory };
   if (type === 'qemu') {
+    const isWin = os === 'windows';
     if (ciuser) p.ciuser = ciuser;
     if (cipassword) p.cipassword = cipassword;
-    if (sshkeys) p.sshkeys = encodeURIComponent(sshkeys); // автонастройка SSH
+    if (sshkeys && !isWin) p.sshkeys = encodeURIComponent(sshkeys); // автонастройка SSH
     if (ip) p.ipconfig0 = `ip=${ip},gw=${gw}`;
     p.nameserver = '8.8.8.8 1.1.1.1';
+    if (isWin) {
+      // cloudbase-init читает ConfigDrive2, а НЕ nocloud. Proxmox выбирает citype по
+      // ostype, поэтому на шаблоне с забытым/неверным ostype он молча оставит nocloud —
+      // и гость не увидит ни пароля, ни статического IP. Задаём явно.
+      p.citype = 'configdrive2';
+      // vendor-сниппет — чисто линуксовый cloud-config (sshd/apt). Если он остался в
+      // конфиге шаблона, cloudbase-init на нём спотыкается: снимаем принудительно.
+      p.delete = 'cicustom';
+    } else if (vendorSnippet) {
+      // vendor-data: включает вход по паролю и ставит guest agent (см. server/cloudinit.js).
+      // user-data остаётся сгенерированным Proxmox — ciuser/cipassword не теряем.
+      p.cicustom = `vendor=${vendorSnippet}`;
+    }
   }
   return pve('POST', `/nodes/${node}/${type}/${vmid}/config`, p);
 }
@@ -374,5 +413,5 @@ module.exports = {
   backupStorages, listBackups, createBackup, deleteBackup, restoreArchive,
   getVmConfig, setVmConfig, statusCurrent, setNetRate, setGuestPassword, vncProxy,
   taskStatus, listAllBackupArchives, listIsos,
-  listTemplates, nextVmid, cloneTemplate, configureVm, resizeDiskTo, deleteVm,
+  listTemplates, detectTemplateOs, nextVmid, cloneTemplate, configureVm, resizeDiskTo, deleteVm,
 };

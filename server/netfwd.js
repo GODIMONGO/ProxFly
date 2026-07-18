@@ -47,7 +47,14 @@ function buildScript() {
     `  nft list chain ip filter DOCKER-USER | grep -q "daddr ${NAT_SUBNET} accept" || nft insert rule ip filter DOCKER-USER ip daddr ${NAT_SUBNET} accept`,
     `  nft list chain ip filter DOCKER-USER | grep -q "saddr ${NAT_SUBNET} accept" || nft insert rule ip filter DOCKER-USER ip saddr ${NAT_SUBNET} accept`,
     `fi`,
+    // Форвардинг. net.ipv4.ip_forward=1 (== conf.all.forwarding) НЕ гарантирует
+    // форвардинг на конкретном интерфейсе: dhcpcd/ifupdown при переподнятии WAN-моста
+    // сбрасывают conf.<iface>.forwarding в 0, и тогда весь ВХОДЯЩИЙ трафик к ВМ
+    // молча умирает после DNAT (в FORWARD он уже не попадает), а исходящий работает —
+    // диагностируется крайне тяжело. Поэтому явно ставим и per-interface.
     'sysctl -qw net.ipv4.ip_forward=1',
+    `sysctl -qw net.ipv4.conf.${WAN_IFACE}.forwarding=1 2>/dev/null`,
+    'sysctl -qw net.ipv4.conf.vmbr2.forwarding=1 2>/dev/null',
     // Блокировка интернета гостям с превышенной квотой (over_action='block').
     // Цепочка PROXFLY_BLOCK стоит первой в FORWARD — DROP до Docker/ACCEPT-правил.
     'iptables -N PROXFLY_BLOCK 2>/dev/null',
@@ -83,6 +90,10 @@ function buildScript() {
       }
     }
   }
+  // Общий MASQUERADE для режима 'ports' — ПОСЛЕДНИМ правилом цепочки: машины с
+  // выделенным IP уже вышли по своему -j SNAT выше, остальным нужен общий WAN-IP,
+  // иначе исходящий трафик уходит с приватным src и интернета у гостя просто нет.
+  L.push(`iptables -t nat -A PROXFLY_SNAT -s ${NAT_SUBNET} ! -d ${NAT_SUBNET} -o ${WAN_IFACE} -j MASQUERADE`);
   return L.join('\n');
 }
 

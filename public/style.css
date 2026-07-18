@@ -52,6 +52,17 @@ code {
 .pulse { animation: pulse 2s infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
 
+/* QR для 2FA. Фон всегда белый — панель тёмная, а сканеры ждут тёмное на светлом.
+   Светлое поле вокруг кода (quiet zone, 4 модуля) рисует сам генератор, padding не нужен.
+   На узких экранах код ужимается, сохраняя пропорции. */
+.qr-code {
+  display: block;
+  background: #fff;
+  border-radius: 6px;
+  max-width: 100%;
+  height: auto;
+}
+
 /* ── Графики мониторинга (uPlot, тёмная тема) ── */
 .chart-box {
   width: 100%;

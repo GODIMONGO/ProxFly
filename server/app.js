@@ -20,6 +20,7 @@ const store = require('./store');
 const auth = require('./auth');
 const pveApi = require('./pve');
 const netfwd = require('./netfwd');
+const cloudinit = require('./cloudinit');
 const { pve, listGuests, findGuest, guestAction } = pveApi;
 
 const PORT = parseInt(process.env.PORT || '8787', 10);
@@ -62,7 +63,10 @@ function readBody(req) {
 }
 
 function publicUser(u) {
-  return { username: u.username, role: u.role, vms: u.vms || [], createdAt: u.createdAt };
+  return {
+    username: u.username, role: u.role, vms: u.vms || [], createdAt: u.createdAt,
+    totpEnabled: !!u.totp_enabled,
+  };
 }
 
 /** Может ли пользователь управлять этой машиной. */
@@ -139,6 +143,50 @@ function checkLoginRate(ip) {
   }
 }
 
+// Защита от перебора кода 2FA: не более 5 неудачных попыток за 5 минут на пользователя.
+// Ключ — имя существующего пользователя (сюда попадаем только после верного пароля),
+// поэтому размер карты ограничен числом учётных записей.
+const TOTP_MAX_FAILS = 5;
+const TOTP_FAIL_WINDOW_MS = 5 * 60 * 1000;
+const totpAttempts = new Map();
+
+function checkTotpRate(username) {
+  const rec = totpAttempts.get(username);
+  if (rec && Date.now() < rec.resetAt && rec.count >= TOTP_MAX_FAILS) {
+    throw httpError(429, 'Слишком много неверных кодов. Подождите 5 минут.');
+  }
+}
+
+function registerTotpFail(username) {
+  const now = Date.now();
+  const rec = totpAttempts.get(username);
+  if (!rec || now >= rec.resetAt) totpAttempts.set(username, { count: 1, resetAt: now + TOTP_FAIL_WINDOW_MS });
+  else rec.count++;
+}
+
+function clearTotpFails(username) {
+  totpAttempts.delete(username);
+}
+
+/**
+ * Второй фактор при входе или при управлении 2FA.
+ * Принимает либо TOTP-код, либо резервный код (последний сжигается).
+ */
+function checkSecondFactor(user, body) {
+  checkTotpRate(user.username);
+  const code = String(body.code || '').trim();
+  const recovery = String(body.recovery || '').trim();
+  let ok = false;
+  if (code) ok = auth.verifyTotp(user.totp_secret, code);
+  else if (recovery) ok = store.useRecoveryCode(user.username, recovery);
+  if (!ok) {
+    registerTotpFail(user.username);
+    return false;
+  }
+  clearTotpFails(user.username);
+  return true;
+}
+
 route('POST', '/api/login', async (ctx) => {
   const ip = clientIp(ctx.req);
   checkLoginRate(ip);
@@ -147,6 +195,16 @@ route('POST', '/api/login', async (ctx) => {
   if (!user || !store.verifyPassword(password || '', user)) {
     store.audit(username || '?', 'login.fail', null, { ip });
     throw httpError(401, 'Неверный логин или пароль');
+  }
+  // Второй фактор: без кода сессия не выдаётся вовсе
+  if (user.totp_enabled) {
+    if (!ctx.body.code && !ctx.body.recovery) {
+      throw httpError(401, 'Требуется код двухфакторной авторизации', { twofa_required: true });
+    }
+    if (!checkSecondFactor(user, ctx.body)) {
+      store.audit(user.username, 'login.2fa.fail', null, { ip });
+      throw httpError(401, 'Неверный код подтверждения', { twofa_required: true });
+    }
   }
   loginAttempts.delete(ip);
   store.audit(user.username, 'login.ok', null, { ip });
@@ -162,6 +220,56 @@ route('POST', '/api/logout', async (ctx) => {
 });
 
 route('GET', '/api/me', async (ctx) => ({ user: publicUser(requireUser(ctx)) }));
+
+/* ── Двухфакторная авторизация (только своя, под текущей сессией) ──
+ * API-ключей биллинга это не касается — там аутентификация по X-API-Key.
+ */
+
+route('GET', '/api/2fa/status', async (ctx) => {
+  const user = requireUser(ctx);
+  return {
+    enabled: !!user.totp_enabled,
+    pending: !user.totp_enabled && !!user.totp_secret, // секрет выдан, но код ещё не подтверждён
+    recoveryLeft: user.totpRecovery.length,
+  };
+});
+
+// Шаг 1: выдать секрет. 2FA пока НЕ включается — ждём подтверждения кодом.
+route('POST', '/api/2fa/setup', async (ctx) => {
+  const user = requireUser(ctx);
+  if (user.totp_enabled) throw httpError(400, 'Двухфакторная авторизация уже включена');
+  const secret = auth.generateTotpSecret();
+  store.setTotpSecret(user.username, secret);
+  return { secret, otpauth: auth.otpauthUrl(secret, user.username) };
+});
+
+// Шаг 2: проверить код → включить и выдать резервные коды (показываются один раз).
+route('POST', '/api/2fa/enable', async (ctx) => {
+  const user = requireUser(ctx);
+  if (user.totp_enabled) throw httpError(400, 'Двухфакторная авторизация уже включена');
+  if (!user.totp_secret) throw httpError(400, 'Сначала запросите секрет');
+  checkTotpRate(user.username);
+  if (!auth.verifyTotp(user.totp_secret, ctx.body.code)) {
+    registerTotpFail(user.username);
+    throw httpError(400, 'Неверный код подтверждения');
+  }
+  clearTotpFails(user.username);
+  const recovery = auth.generateRecoveryCodes();
+  store.enableTotp(user.username, recovery);
+  store.audit(user.username, '2fa.enable', null, { ip: clientIp(ctx.req) });
+  return { ok: true, recovery };
+});
+
+// Выключение — только по коду из приложения или резервному коду.
+route('POST', '/api/2fa/disable', async (ctx) => {
+  const user = requireUser(ctx);
+  if (!user.totp_enabled) throw httpError(400, 'Двухфакторная авторизация не включена');
+  if (!ctx.body.code && !ctx.body.recovery) throw httpError(400, 'Укажите код подтверждения');
+  if (!checkSecondFactor(user, ctx.body)) throw httpError(400, 'Неверный код подтверждения');
+  store.disableTotp(user.username);
+  store.audit(user.username, '2fa.disable', null, { ip: clientIp(ctx.req) });
+  return { ok: true };
+});
 
 /* ── Машины ── */
 
@@ -357,10 +465,8 @@ route('GET', '/api/ostemplates', async (ctx) => {
  * на ТОТ ЖЕ VMID, сохранив сетевые настройки (IP/порты). Данные теряются.
  */
 async function doReinstall(actor, guest, { templateVmid, password, sshkeys }) {
-  if (!password || password.length < 8) throw httpError(400, 'Пароль root минимум 8 символов');
-  const templates = await pveApi.listTemplates();
-  const tpl = templates.find((t) => t.vmid === Number(templateVmid));
-  if (!tpl) throw httpError(400, 'Шаблон ОС не найден');
+  const tpl = await findTemplate(templateVmid);
+  validatePassword(password, tpl.os);
   if (tpl.type !== guest.type) {
     throw httpError(400, `Шаблон — для ${tpl.type === 'qemu' ? 'KVM' : 'LXC'}, а машина — ${guest.type === 'qemu' ? 'KVM' : 'LXC'}`);
   }
@@ -374,7 +480,10 @@ async function doReinstall(actor, guest, { templateVmid, password, sshkeys }) {
   const netRec = store.getVmNet(guest.vmid);
   const vmIp = netRec ? netRec.vm_ip : `10.10.10.${100 + (guest.vmid % 150)}`;
   const p = netfwd.allocatePorts(guest.vmid);
-  // назначить/обновить сеть; RDP-порт добавляем только для Windows (в режиме ports)
+  // назначить/обновить сеть; RDP-порт добавляем только для Windows (в режиме ports).
+  // Тип ОС переписываем в ОБОИХ режимах: после переустановки Linux→Windows (или
+  // наоборот) в vm_net должен лежать актуальный os, иначе строка подключения в
+  // панели и биллинге останется от прежней ОС.
   const mode = netRec ? netRec.mode : 'ports';
   if (mode === 'ports') {
     store.setVmNet({
@@ -383,6 +492,13 @@ async function doReinstall(actor, guest, { templateVmid, password, sshkeys }) {
       port_base: netRec ? netRec.port_base : p.port_base,
       port_count: netRec ? netRec.port_count : p.port_count,
       rdp_port: isWin ? (netRec && netRec.rdp_port ? netRec.rdp_port : p.rdp_port) : null,
+      os: tpl.os,
+    });
+  } else {
+    store.setVmNet({
+      vmid: guest.vmid, vm_ip: vmIp, mode: 'ip', public_ip: netRec.public_ip,
+      ssh_port: netRec.ssh_port, port_base: netRec.port_base, port_count: netRec.port_count,
+      rdp_port: null, os: tpl.os,
     });
   }
 
@@ -390,14 +506,17 @@ async function doReinstall(actor, guest, { templateVmid, password, sshkeys }) {
   await destroyGuest(guest);
   await provisionOntoVmid({ vmid: guest.vmid, tpl, name: guest.name, cores, memory, diskGb, password, sshkeys, vmIp });
   await netfwd.apply().catch(() => {});
-  store.audit(actor, 'vm.reinstall', guest.vmid, { template: tpl.name });
+  store.audit(actor, 'vm.reinstall', guest.vmid, { template: tpl.name, os: tpl.os });
 
   const wan = netfwd.wanIp();
   const net = store.getVmNet(guest.vmid);
   const netInfo = net.mode === 'ip'
     ? { mode: 'ip', public_ip: net.public_ip, os: tpl.os }
     : { mode: 'ports', ssh_port: net.ssh_port, port_base: net.port_base, port_count: net.port_count, rdp_port: net.rdp_port, os: tpl.os };
-  return { ok: true, vmid: guest.vmid, template: tpl.name, net: netInfo, wan, ssh: connString(netInfo, wan) };
+  return {
+    ok: true, vmid: guest.vmid, template: tpl.name, os: tpl.os, net: netInfo, wan,
+    winSetup: winSetupInfo(guest.vmid), ssh: connString(netInfo, wan),
+  };
 }
 
 route('POST', '/api/vms/:vmid/reinstall', async (ctx) => {
@@ -407,12 +526,29 @@ route('POST', '/api/vms/:vmid/reinstall', async (ctx) => {
 
 /* ── Rescue-режим (KVM): загрузка с спасательного ISO ── */
 
-route('POST', '/api/vms/:vmid/rescue', async (ctx) => {
-  requireAdmin(ctx); // rescue меняет конфиг/загрузку — только админ
-  const { user, guest } = await accessGuest(ctx);
+// Ключ настройки, под которым лежит СОХРАНЁННЫЙ порядок загрузки машины. Пока он
+// непустой — машина в rescue: именно по нему считается признак «сейчас в rescue».
+const rescuePrevKey = (vmid) => `rescue_prev_${vmid}`;
+
+/** Сейчас ли машина в rescue-режиме. */
+function isRescue(vmid) {
+  return !!store.getSetting(rescuePrevKey(vmid));
+}
+
+/**
+ * Включить/выключить rescue у KVM-машины.
+ *
+ * Вынесено из маршрута, потому что тем же самым обязан пользоваться БИЛЛИНГ:
+ * маршрут был только под requireAdmin, и клиент, у которого не грузится система,
+ * не мог сделать ровно ничего — приходилось писать в поддержку.
+ *
+ * Операция ДОЛГАЯ: машина останавливается (ждём реальной остановки, иначе смена
+ * конфига упрётся в lock файла конфигурации), меняется порядок загрузки и машина
+ * стартует заново.
+ */
+async function doRescue(actor, guest, enable) {
   if (guest.type !== 'qemu') throw httpError(400, 'Rescue доступен только для KVM');
-  const enable = !!ctx.body.enable;
-  const prevKey = `rescue_prev_${guest.vmid}`;
+  const prevKey = rescuePrevKey(guest.vmid);
 
   // Остановить и дождаться полной остановки (иначе смена конфига упрётся в lock)
   const stopAndWait = async () => {
@@ -449,7 +585,7 @@ route('POST', '/api/vms/:vmid/rescue', async (ctx) => {
     // грузимся с ide0 (спасательный ISO) в первую очередь, диск — как запасной
     await setConfig({ ide0: `${iso},media=cdrom`, boot: 'order=ide0;scsi0' });
     const upid = await pveApi.guestAction(guest, 'start');
-    store.audit(user.username, 'rescue.on', guest.vmid);
+    store.audit(actor, 'rescue.on', guest.vmid);
     return { ok: true, rescue: true, upid };
   }
 
@@ -463,21 +599,34 @@ route('POST', '/api/vms/:vmid/rescue', async (ctx) => {
   await setConfig(params);
   store.setSetting(prevKey, '');
   const upid = await pveApi.guestAction(guest, 'start');
-  store.audit(user.username, 'rescue.off', guest.vmid);
+  store.audit(actor, 'rescue.off', guest.vmid);
   return { ok: true, rescue: false, upid };
+}
+
+route('POST', '/api/vms/:vmid/rescue', async (ctx) => {
+  requireAdmin(ctx); // из ПАНЕЛИ rescue по-прежнему только админу
+  const { user, guest } = await accessGuest(ctx);
+  return doRescue(user.username, guest, !!ctx.body.enable);
 });
 
 route('GET', '/api/vms/:vmid/rescue', async (ctx) => {
   const { guest } = await accessGuest(ctx, { allowSuspended: true });
-  return { rescue: !!store.getSetting(`rescue_prev_${guest.vmid}`) };
+  return { rescue: isRescue(guest.vmid) };
 });
 
 /* ── Быстрая смена пароля (QEMU guest agent) ── */
 
 async function doSetPassword(actor, guest, username, password) {
-  if (!password || password.length < 8) throw httpError(400, 'Пароль минимум 8 символов');
-  await pveApi.setGuestPassword(guest, username || 'root', password);
-  store.audit(actor, 'vm.password', guest.vmid, { user: username || 'root' });
+  const net = store.getVmNet(guest.vmid);
+  const isWin = !!net && net.os === 'windows';
+  // Для Windows логин по умолчанию — Administrator: учётки root там нет
+  const login = username || (isWin ? 'Administrator' : 'root');
+  validatePassword(password, isWin ? 'windows' : 'linux');
+  await pveApi.setGuestPassword(guest, login, password);
+  store.audit(actor, 'vm.password', guest.vmid, { user: login });
+  // Ручная смена пароля закрывает провалившуюся фоновую установку: пароль у клиента
+  // снова рабочий, плашка «не удалось задать пароль» должна погаснуть.
+  if (isWin) store.setWinSetup(guest.vmid, 'ok');
   return { ok: true };
 }
 
@@ -520,10 +669,83 @@ async function waitTask(node, upid, timeoutMs = 5 * 60 * 1000) {
   throw httpError(504, 'Задача PVE не завершилась вовремя');
 }
 
+/**
+ * Шаблоны кластера с ОКОНЧАТЕЛЬНЫМ типом ОС.
+ *
+ * pveApi.listTemplates() лишь угадывает тип по ostype/имени. Ручная запись админа
+ * (store.template_os) всегда важнее: именно от значения `os` зависит вся ветка
+ * провижина (Administrator+RDP+guest agent против root+SSH+vendor-сниппет), и
+ * ошибка здесь означает нерабочую машину у клиента. Поэтому ЛЮБОЙ код, которому
+ * нужен шаблон, ходит сюда, а не в pveApi.listTemplates() напрямую.
+ */
+async function listOsImages() {
+  const tpls = await pveApi.listTemplates();
+  const overrides = store.listTemplateOs();
+  return tpls.map((t) => {
+    const manual = overrides[t.vmid];
+    return manual
+      ? { ...t, os: manual, osSource: 'manual', osDetected: t.os }
+      : { ...t, osDetected: t.os };
+  });
+}
+
+/** Шаблон по VMID с проверенным типом ОС (общая точка для create/reinstall). */
+async function findTemplate(templateVmid) {
+  const tpl = (await listOsImages()).find((t) => t.vmid === Number(templateVmid));
+  if (!tpl) throw httpError(400, 'Шаблон ОС не найден');
+  if (tpl.os === 'windows' && tpl.type !== 'qemu') {
+    throw httpError(400, 'Windows возможен только на KVM-шаблоне (у LXC-шаблона тип ОС должен быть linux)');
+  }
+  return tpl;
+}
+
+/**
+ * Windows отвергает пароль, не проходящий политику сложности, и guest agent
+ * возвращает при этом ошибку — клиент получал машину без пароля и без причины.
+ * Проверяем ДО клонирования, чтобы отказ был мгновенным и понятным.
+ */
+function validatePassword(password, os) {
+  if (!password || password.length < 8) throw httpError(400, 'Пароль минимум 8 символов');
+  if (os !== 'windows') return;
+  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^a-zA-Z0-9]/].filter((re) => re.test(password)).length;
+  if (classes < 3) {
+    throw httpError(400,
+      'Пароль Windows: минимум 8 символов и минимум три группы из четырёх — ' +
+      'строчные, заглавные, цифры, спецсимволы (политика сложности Windows)');
+  }
+}
+
 // Доступные ОС для установки (шаблоны кластера)
 route('GET', '/api/os-images', async (ctx) => {
   requireUser(ctx);
-  return pveApi.listTemplates();
+  return listOsImages();
+});
+
+/**
+ * Задать тип ОС шаблона вручную (только админ). os = '' снимает переопределение
+ * и возвращает автоопределение по ostype/имени.
+ */
+route('PUT', '/api/os-images/:vmid/os', async (ctx) => {
+  const user = requireAdmin(ctx);
+  const vmid = Number(ctx.params.vmid);
+  const os = ctx.body.os === '' || ctx.body.os == null ? null : String(ctx.body.os);
+  if (os !== null && !['linux', 'windows'].includes(os)) throw httpError(400, 'Тип ОС: linux или windows');
+  const tpl = (await pveApi.listTemplates()).find((t) => t.vmid === vmid);
+  if (!tpl) throw httpError(404, 'Шаблон не найден на кластере');
+  if (os === 'windows' && tpl.type !== 'qemu') throw httpError(400, 'Windows возможен только для KVM-шаблона');
+  store.setTemplateOs(vmid, os);
+  store.audit(user.username, 'template.os', vmid, { os, name: tpl.name });
+  return { ok: true, vmid, os };
+});
+
+/**
+ * Windows-машины, на которых фоновая установка пароля Administrator провалилась.
+ * Админ обязан узнать об этом сам, не дожидаясь тикета от клиента: до этой ручки
+ * единственным следом отказа была строка в журнале, которую никто не читает.
+ */
+route('GET', '/api/winsetup/failed', async (ctx) => {
+  requireAdmin(ctx);
+  return store.listWinSetupFailed();
 });
 
 /** Надёжно остановить и удалить ВМ (с ретраем на «is running»/lock). */
@@ -580,25 +802,72 @@ async function provisionOntoVmid({ vmid, tpl, name, cores, memory, diskGb, passw
     ciuser: isWin ? 'Administrator' : 'root',
     cipassword: password, sshkeys: isWin ? undefined : (sshkeys || undefined),
     ip: vmIp + '/24', gw: '10.10.10.1',
+    // Linux cloud-образы по умолчанию запрещают вход по паролю — без этого сниппета
+    // выданный клиенту пароль root не работает вообще (см. server/cloudinit.js).
+    // Для Windows сниппет НЕ подставляем: configureVm по os='windows' ещё и
+    // принудительно снимает cicustom и ставит citype=configdrive2.
+    vendorSnippet: isWin ? undefined : cloudinit.vendorRef(store),
+    os: tpl.os,
   });
   await pveApi.resizeDiskTo({ node: tpl.node, vmid, type: tpl.type, sizeGb: Number(diskGb) || 10 }).catch(() => {});
   await pveApi.guestAction({ node: tpl.node, vmid, type: tpl.type }, 'start');
   // Windows: cloudbase-init поднимает сеть/hostname, но пароль на Proxmox не применяет —
   // ставим Administrator-пароль через QEMU guest agent, как только гость загрузится (фоном).
-  if (isWin) applyWindowsPassword({ node: tpl.node, vmid, type: tpl.type }, password);
+  if (isWin) {
+    applyWindowsPassword({ node: tpl.node, vmid, type: tpl.type }, password);
+  } else {
+    // Переустановка Windows → Linux: старый статус не должен висеть на машине
+    store.deleteWinSetup(vmid);
+  }
 }
 
-/** Фоновая установка пароля Administrator через guest agent (ждём загрузки Windows). */
+// Фоновая установка пароля Windows: 45 попыток по 12 с ≈ 9 минут ожидания агента.
+const WIN_PW_TRIES = 45;
+const WIN_PW_DELAY_MS = 12000;
+
+/**
+ * Фоновая установка пароля Administrator через QEMU guest agent (ждём загрузки Windows).
+ *
+ * Раньше эта функция при неудаче просто писала строку в журнал и завершалась: клиент
+ * получал машину, к которой невозможно подключиться, и никакого объяснения — ни в
+ * панели, ни в биллинге. Теперь весь ход пишется в store.win_setup (pending → ok |
+ * failed) и отдаётся в /api/vms/:vmid/network и /api/billing/vms/:vmid/network,
+ * а провал дополнительно виден админу в разделе «Шаблоны ОС».
+ */
 async function applyWindowsPassword(guest, password, username = 'Administrator') {
-  for (let i = 0; i < 45; i++) {
-    await new Promise((r) => setTimeout(r, 12000));
+  store.setWinSetup(guest.vmid, 'pending');
+  let lastErr = 'QEMU guest agent не ответил';
+  for (let i = 0; i < WIN_PW_TRIES; i++) {
+    await new Promise((r) => setTimeout(r, WIN_PW_DELAY_MS));
     try {
       await pveApi.setGuestPassword(guest, username, password);
+      store.setWinSetup(guest.vmid, 'ok', { attempts: i + 1 });
       store.audit('system', 'vm.winpassword', guest.vmid, { ok: true, tries: i + 1 });
-      return;
-    } catch { /* агент ещё не поднялся — повторим */ }
+      return true;
+    } catch (e) {
+      lastErr = e.message || String(e);
+      // Отказ по политике сложности агент возвращает сразу, и повтор не поможет —
+      // не ждём впустую 9 минут, а сообщаем причину.
+      if (/complexity|policy|password/i.test(lastErr) && !/agent|not running|QGA/i.test(lastErr)) break;
+      store.setWinSetup(guest.vmid, 'pending', { attempts: i + 1, error: lastErr });
+    }
   }
-  store.audit('system', 'vm.winpassword', guest.vmid, { ok: false });
+  store.setWinSetup(guest.vmid, 'failed', { attempts: WIN_PW_TRIES, error: lastErr });
+  store.audit('system', 'vm.winpassword', guest.vmid, { ok: false, error: lastErr });
+  return false;
+}
+
+/** Понятный клиенту текст по состоянию установки пароля Windows (null — показывать нечего). */
+function winSetupInfo(vmid) {
+  const rec = store.getWinSetup(vmid);
+  if (!rec) return null;
+  const message = rec.status === 'pending'
+    ? 'Windows устанавливает пароль Administrator — это занимает до 10 минут после создания сервера. Обновите страницу позже.'
+    : rec.status === 'failed'
+      ? 'Не удалось задать пароль Administrator: гостевая ОС не ответила (не запустился QEMU guest agent). ' +
+        'Задайте пароль вручную кнопкой «Сменить пароль» — если ошибка повторится, обратитесь в поддержку.'
+      : null;
+  return { status: rec.status, attempts: rec.attempts, updatedAt: rec.updatedAt, error: rec.error, message };
 }
 
 /** Строка подключения по данным сети (SSH для Linux, RDP для Windows). */
@@ -623,11 +892,9 @@ function serializeVmCreate(fn) {
 // Создать сервер: клон шаблона → сеть → cloud-init → старт (+ назначение владельцу)
 async function createServer(actorName, body) {
   const { templateVmid, hostname, password, cores, memory, diskGb, sshkeys, netMode, ownerUsername } = body;
-  if (!password || password.length < 8) throw httpError(400, 'Пароль root минимум 8 символов');
   return serializeVmCreate(async () => {
-  const templates = await pveApi.listTemplates();
-  const tpl = templates.find((t) => t.vmid === Number(templateVmid));
-  if (!tpl) throw httpError(400, 'Шаблон ОС не найден');
+  const tpl = await findTemplate(templateVmid);
+  validatePassword(password, tpl.os);
 
   const isWin = tpl.os === 'windows';
   const newVmid = await pveApi.nextVmid(300);
@@ -639,11 +906,11 @@ async function createServer(actorName, body) {
   if (netMode === 'ip') {
     const pub = store.claimFreeIp(newVmid);
     if (!pub) throw httpError(400, 'Нет свободных выделенных IP в пуле (добавьте в разделе «IP-адреса»)');
-    store.setVmNet({ vmid: newVmid, vm_ip: vmIp, mode: 'ip', public_ip: pub });
+    store.setVmNet({ vmid: newVmid, vm_ip: vmIp, mode: 'ip', public_ip: pub, os: tpl.os });
     netInfo = { mode: 'ip', public_ip: pub, os: tpl.os };
   } else {
     const p = netfwd.allocatePorts(newVmid);
-    store.setVmNet({ vmid: newVmid, vm_ip: vmIp, mode: 'ports', ssh_port: p.ssh_port, port_base: p.port_base, port_count: p.port_count, rdp_port: isWin ? p.rdp_port : null });
+    store.setVmNet({ vmid: newVmid, vm_ip: vmIp, mode: 'ports', ssh_port: p.ssh_port, port_base: p.port_base, port_count: p.port_count, rdp_port: isWin ? p.rdp_port : null, os: tpl.os });
     netInfo = { mode: 'ports', ...p, rdp_port: isWin ? p.rdp_port : undefined, os: tpl.os };
   }
   await netfwd.apply().catch((e) => console.error('[netfwd]', e.message));
@@ -657,10 +924,17 @@ async function createServer(actorName, body) {
       store.updateUser(ownerUsername, { vms: [...(owner.vms || []), newVmid] });
     }
   }
-  store.audit(actorName, 'vm.create', newVmid, { template: tpl.name, net: netInfo.mode, owner: ownerUsername || null });
+  store.audit(actorName, 'vm.create', newVmid, { template: tpl.name, os: tpl.os, net: netInfo.mode, owner: ownerUsername || null });
 
   const wan = netfwd.wanIp();
-  return { ok: true, vmid: newVmid, name, vmIp, wan, net: netInfo, ssh: connString(netInfo, wan) };
+  return {
+    ok: true, vmid: newVmid, name, vmIp, wan, net: netInfo,
+    os: tpl.os, template: tpl.name,
+    // Для Windows пароль ставится агентом уже после ответа — отдаём вызывающему
+    // (в т.ч. биллингу) статус, чтобы клиенту было что показать вместо пустоты.
+    winSetup: winSetupInfo(newVmid),
+    ssh: connString(netInfo, wan),
+  };
   }); // serializeVmCreate
 }
 
@@ -681,11 +955,19 @@ route('GET', '/api/wan', async (ctx) => {
   return { wan: netfwd.wanIp() };
 });
 
-// Сетевые данные машины (для показа строки подключения)
+// Сетевые данные машины (для показа строки подключения).
+// net.os говорит, что показывать — ssh или RDP; winSetup — идёт ли ещё фоновая
+// установка пароля Administrator (или провалилась ли она).
 route('GET', '/api/vms/:vmid/network', async (ctx) => {
   await accessGuest(ctx, { allowSuspended: true });
-  const net = store.getVmNet(ctx.params.vmid);
-  return { net, wan: netfwd.wanIp() };
+  const vmid = Number(ctx.params.vmid);
+  const net = store.getVmNet(vmid);
+  const wan = netfwd.wanIp();
+  return {
+    net, wan,
+    conn: net ? connString(net, wan) : null,
+    winSetup: winSetupInfo(vmid),
+  };
 });
 
 // Редактирование сервера (только админ): ресурсы + владелец
@@ -731,6 +1013,7 @@ route('DELETE', '/api/vms/:vmid', async (ctx) => {
   if (guest) await destroyGuest(guest);
   store.releasePoolIp(vmid);
   store.deleteVmNet(vmid);
+  store.deleteWinSetup(vmid);
   store.unsuspendVm(vmid);
   for (const u of store.listUsers()) {
     if ((u.vms || []).includes(vmid)) store.updateUser(u.username, { vms: u.vms.filter((v) => v !== vmid) });
@@ -810,6 +1093,18 @@ route('DELETE', '/api/users/:username', async (ctx) => {
   const admin = requireAdmin(ctx);
   if (admin.username === ctx.params.username) throw httpError(400, 'Нельзя удалить себя');
   store.deleteUser(ctx.params.username);
+  return { ok: true };
+});
+
+// Сброс 2FA клиенту, потерявшему телефон. Обойти чужую 2FA админ не может —
+// только полностью снять её, и это попадает в журнал.
+route('POST', '/api/users/:username/2fa/reset', async (ctx) => {
+  const admin = requireAdmin(ctx);
+  const target = store.findUser(ctx.params.username);
+  if (!target) throw httpError(404, 'Пользователь не найден');
+  store.disableTotp(target.username);
+  clearTotpFails(target.username);
+  store.audit(admin.username, '2fa.reset', null, { user: target.username });
   return { ok: true };
 });
 
@@ -931,7 +1226,11 @@ route('GET', '/api/billing/vms/:vmid/network', async (ctx) => {
   const vmid = Number(ctx.params.vmid);
   const guest = await findGuest(vmid);
   if (!guest) throw httpError(404, 'Машина не найдена');
-  return { vmid, net: store.getVmNet(vmid), wan: netfwd.wanIp() };
+  const net = store.getVmNet(vmid);
+  const wan = netfwd.wanIp();
+  // os/winSetup нужны биллингу, чтобы карточка VDS показала RDP + Administrator
+  // вместо ssh root@ и объяснила клиенту паузу/сбой установки пароля Windows.
+  return { vmid, net, wan, os: net ? net.os : null, winSetup: winSetupInfo(vmid) };
 });
 
 route('POST', '/api/billing/vms/:vmid/suspend', async (ctx) => {
@@ -983,7 +1282,7 @@ route('GET', '/api/billing/ostemplates', async (ctx) => {
 // Список ОС-шаблонов кластера (vmid/имя/os) — биллинг маппит выбор ОС → templateVmid
 route('GET', '/api/billing/os-images', async (ctx) => {
   requireApiKey(ctx);
-  return pveApi.listTemplates();
+  return listOsImages();
 });
 
 // Терминация услуги: снести VDS + освободить IP/порты + отвязать (для биллинга при закрытии заказа)
@@ -994,6 +1293,7 @@ route('POST', '/api/billing/vms/:vmid/terminate', async (ctx) => {
   if (guest) await destroyGuest(guest);
   store.releasePoolIp(vmid);
   store.deleteVmNet(vmid);
+  store.deleteWinSetup(vmid);
   store.unsuspendVm(vmid);
   for (const u of store.listUsers()) {
     if ((u.vms || []).includes(vmid)) store.updateUser(u.username, { vms: u.vms.filter((v) => v !== vmid) });
@@ -1015,6 +1315,44 @@ route('POST', '/api/billing/vms/:vmid/password', async (ctx) => {
   const guest = await findGuest(ctx.params.vmid);
   if (!guest) throw httpError(404, 'Машина не найдена');
   return doSetPassword('apikey:' + key.name, guest, ctx.body.username, ctx.body.password);
+});
+
+/* ── Rescue-режим для БИЛЛИНГА ──
+ * Штатный /api/vms/:vmid/rescue сидит под requireAdmin, поэтому клиент биллинга
+ * им воспользоваться не мог вовсе. Здесь та же логика (doRescue), но под
+ * API-ключом: биллинг сам проверяет, что зовущий — владелец сервера.
+ */
+route('GET', '/api/billing/vms/:vmid/rescue', async (ctx) => {
+  requireApiKey(ctx);
+  const vmid = Number(ctx.params.vmid);
+  const guest = await findGuest(vmid);
+  if (!guest) throw httpError(404, 'Машина не найдена');
+  return {
+    vmid,
+    rescue: isRescue(vmid),
+    // Без настроенного ISO включать нечего — биллинг обязан это знать ЗАРАНЕЕ,
+    // чтобы не показывать клиенту кнопку, которая гарантированно вернёт ошибку.
+    available: guest.type === 'qemu' && !!store.getSetting('rescue_iso'),
+  };
+});
+
+route('POST', '/api/billing/vms/:vmid/rescue', async (ctx) => {
+  const key = requireApiKey(ctx);
+  const guest = await findGuest(ctx.params.vmid);
+  if (!guest) throw httpError(404, 'Машина не найдена');
+  return doRescue('apikey:' + key.name, guest, !!ctx.body.enable);
+});
+
+/* ── Пул выделенных IP для БИЛЛИНГА ──
+ * Биллинг продаёт выделенный IP отдельной платной опцией и ОБЯЗАН до оплаты
+ * знать, есть ли свободные адреса: пул сейчас пуст, и молчаливый отказ уже после
+ * списания денег — худший из возможных сценариев.
+ */
+route('GET', '/api/billing/ippool', async (ctx) => {
+  requireApiKey(ctx);
+  const rows = store.listPoolIps();
+  const free = rows.filter((r) => r.status === 'free').length;
+  return { total: rows.length, free, assigned: rows.length - free };
 });
 
 route('POST', '/api/billing/vms/:vmid/assign', async (ctx) => {
@@ -1055,9 +1393,11 @@ async function doUnsuspend(vmid, start) {
 
 /* ── Guard-хелперы ── */
 
-function httpError(code, message) {
+// extra — дополнительные поля в теле ответа (например, { twofa_required: true })
+function httpError(code, message, extra) {
   const e = new Error(message);
   e.statusCode = code;
+  if (extra) e.extra = extra;
   return e;
 }
 
@@ -1127,7 +1467,11 @@ const server = http.createServer(async (req, res) => {
       const code = err.statusCode || 500;
       if (code >= 500) console.error(`[error] ${req.method} ${urlPath}:`, err.message);
       // 5xx — не раскрываем детали PVE/внутренних ошибок наружу (M4)
-      if (!res.headersSent) send(res, code, { error: code >= 500 ? 'Внутренняя ошибка сервера' : err.message });
+      if (!res.headersSent) {
+        const body = { error: code >= 500 ? 'Внутренняя ошибка сервера' : err.message };
+        if (code < 500 && err.extra) Object.assign(body, err.extra);
+        send(res, code, body);
+      }
     }
     return;
   }
@@ -1244,6 +1588,9 @@ server.listen(PORT, BIND, () => {
   // Восстановить проброс портов/1:1 NAT из БД (переживает перезагрузку)
   netfwd.apply().then(() => console.log('[netfwd] правила сети применены'))
     .catch((e) => console.error('[netfwd] ошибка применения:', e.message));
+  // cloud-init vendor-сниппет (вход по паролю + guest agent) — кладём/обновляем при старте
+  const ciRef = cloudinit.ensureVendorSnippet(store);
+  console.log(ciRef ? `[cloudinit] vendor-сниппет: ${ciRef}` : '[cloudinit] vendor-сниппет НЕ установлен');
   // Учёт трафика каждые 2 минуты
   setInterval(() => accountTraffic().catch((e) => console.error('[traffic]', e.message)), 120000);
   setTimeout(() => accountTraffic().catch(() => {}), 15000);

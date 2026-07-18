@@ -95,6 +95,28 @@ function getDb() {
       last_bytes INTEGER NOT NULL DEFAULT 0,
       shaped     INTEGER NOT NULL DEFAULT 0  -- 1 = скорость урезана из-за квоты
     );
+    -- Явно заданный админом тип ОС шаблона кластера. Автоопределение по ostype
+    -- конфига работает только если ostype на шаблоне выставлен правильно, а на
+    -- собранных вручную Windows-шаблонах это забывают сделать — тогда машина
+    -- уезжает в Linux-ветку провижина (root + vendor-сниппет) и не работает.
+    -- Запись здесь всегда побеждает автоопределение.
+    CREATE TABLE IF NOT EXISTS template_os (
+      vmid INTEGER PRIMARY KEY,
+      os   TEXT NOT NULL,               -- linux | windows
+      at   TEXT NOT NULL
+    );
+    -- Состояние фоновой установки пароля Administrator через QEMU guest agent.
+    -- Windows не принимает пароль от Proxmox через cloud-init, поэтому он ставится
+    -- агентом уже после загрузки гостя. Если агент не поднялся — клиент остаётся
+    -- без пароля, и об этом обязаны узнать и админ, и клиент (см. server/app.js).
+    CREATE TABLE IF NOT EXISTS win_setup (
+      vmid       INTEGER PRIMARY KEY,
+      status     TEXT NOT NULL,         -- pending | ok | failed
+      attempts   INTEGER NOT NULL DEFAULT 0,
+      started_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      error      TEXT
+    );
   `);
   // Миграция: колонки лимита скорости/квоты в vm_limits (если ещё нет)
   for (const col of ['net_rate INTEGER', 'traffic_gb INTEGER', "over_action TEXT NOT NULL DEFAULT 'shape'"]) {
@@ -104,13 +126,42 @@ function getDb() {
   try { db.exec('ALTER TABLE vm_traffic_state ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0'); } catch { /* уже есть */ }
   // Миграция: проброшенный порт RDP → гость:3389 (для Windows в режиме ports)
   try { db.exec('ALTER TABLE vm_net ADD COLUMN rdp_port INTEGER'); } catch { /* уже есть */ }
+  // Миграция: тип ОС выданной машины (linux | windows). Раньше «виндовость» угадывали
+  // по наличию rdp_port, но у Windows с ВЫДЕЛЕННЫМ IP порт RDP не пробрасывается —
+  // и панель/биллинг показывали такому клиенту строку `ssh root@…`.
+  try {
+    db.exec('ALTER TABLE vm_net ADD COLUMN os TEXT');
+    // Разовый бэкфилл для машин, выданных ДО появления колонки: там единственный
+    // след Windows — проброшенный порт RDP (ровно по нему раньше и определяли тип).
+    // Без этого у существующих Windows-машин строка подключения откатилась бы
+    // на `ssh root@…`. Машинам с выделенным IP восстановить тип неоткуда —
+    // они остаются linux, как и вели себя до этой правки.
+    db.exec("UPDATE vm_net SET os = 'windows' WHERE os IS NULL AND rdp_port IS NOT NULL");
+    db.exec("UPDATE vm_net SET os = 'linux' WHERE os IS NULL");
+  } catch { /* уже есть */ }
+  // Миграция: двухфакторная авторизация (TOTP) у пользователей
+  for (const col of [
+    'totp_secret TEXT',                                  // base32-секрет (есть и до включения)
+    'totp_enabled INTEGER NOT NULL DEFAULT 0',            // 1 = 2FA требуется при входе
+    "totp_recovery TEXT NOT NULL DEFAULT '[]'",           // JSON-массив sha256 резервных кодов
+  ]) {
+    try { db.exec(`ALTER TABLE users ADD COLUMN ${col}`); } catch { /* уже есть */ }
+  }
   try { fs.chmodSync(DB_FILE, 0o600); } catch { /* не критично */ }
   return db;
 }
 
 function rowToUser(r) {
   if (!r) return null;
-  return { ...r, vms: JSON.parse(r.vms), createdAt: r.created_at };
+  let recovery = [];
+  try { recovery = JSON.parse(r.totp_recovery || '[]'); } catch { /* битый JSON — считаем, что кодов нет */ }
+  return {
+    ...r,
+    vms: JSON.parse(r.vms),
+    createdAt: r.created_at,
+    totpEnabled: !!r.totp_enabled,
+    totpRecovery: Array.isArray(recovery) ? recovery : [],
+  };
 }
 
 /* ── Секрет для подписи сессий ── */
@@ -181,6 +232,55 @@ function updateUser(username, patch) {
 function deleteUser(username) {
   const res = getDb().prepare('DELETE FROM users WHERE username = ?').run(username);
   if (res.changes === 0) throw new Error('Пользователь не найден');
+}
+
+/* ── Двухфакторная авторизация (TOTP) ── */
+
+/** Резервный код к каноническому виду: только буквы/цифры в верхнем регистре. */
+function normalizeRecoveryCode(code) {
+  return String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+/** Резервные коды храним только хэшами (энтропии хватает, соль не нужна). */
+function hashRecoveryCode(code) {
+  return crypto.createHash('sha256').update(normalizeRecoveryCode(code)).digest('hex');
+}
+
+/** Сохранить свежий секрет. 2FA при этом остаётся выключенной до подтверждения кодом. */
+function setTotpSecret(username, secret) {
+  const res = getDb().prepare(
+    "UPDATE users SET totp_secret = ?, totp_enabled = 0, totp_recovery = '[]' WHERE username = ?"
+  ).run(secret, username);
+  if (res.changes === 0) throw new Error('Пользователь не найден');
+}
+
+/** Включить 2FA и записать хэши выданных резервных кодов. */
+function enableTotp(username, recoveryCodes) {
+  const hashes = JSON.stringify((recoveryCodes || []).map(hashRecoveryCode));
+  const res = getDb().prepare(
+    'UPDATE users SET totp_enabled = 1, totp_recovery = ? WHERE username = ?'
+  ).run(hashes, username);
+  if (res.changes === 0) throw new Error('Пользователь не найден');
+}
+
+/** Выключить 2FA: убрать секрет и все резервные коды. */
+function disableTotp(username) {
+  getDb().prepare(
+    "UPDATE users SET totp_secret = NULL, totp_enabled = 0, totp_recovery = '[]' WHERE username = ?"
+  ).run(username);
+}
+
+/** Проверить резервный код и сжечь его (одноразовый). */
+function useRecoveryCode(username, code) {
+  if (!normalizeRecoveryCode(code)) return false;
+  const user = findUser(username);
+  if (!user || !user.totp_enabled) return false;
+  const target = hashRecoveryCode(code);
+  const left = user.totpRecovery.filter((h) => h !== target);
+  if (left.length === user.totpRecovery.length) return false; // такого кода нет
+  getDb().prepare('UPDATE users SET totp_recovery = ? WHERE username = ?')
+    .run(JSON.stringify(left), username);
+  return true;
 }
 
 /* ── API-ключи (для биллинга) ── */
@@ -261,6 +361,68 @@ function deleteOsTemplate(id) {
   if (res.changes === 0) throw new Error('Шаблон не найден');
 }
 
+/* ── Тип ОС шаблонов кластера (переопределение автоопределения) ── */
+
+const OS_KINDS = ['linux', 'windows'];
+
+/** Карта vmid → 'linux' | 'windows' для всех шаблонов, заданных админом вручную. */
+function listTemplateOs() {
+  const map = {};
+  for (const r of getDb().prepare('SELECT vmid, os FROM template_os').all()) map[r.vmid] = r.os;
+  return map;
+}
+
+function getTemplateOs(vmid) {
+  const r = getDb().prepare('SELECT os FROM template_os WHERE vmid = ?').get(Number(vmid));
+  return r ? r.os : null;
+}
+
+/** Задать тип ОС шаблона; os = null снимает переопределение (вернётся автоопределение). */
+function setTemplateOs(vmid, os) {
+  const d = getDb();
+  if (os == null || os === '') {
+    d.prepare('DELETE FROM template_os WHERE vmid = ?').run(Number(vmid));
+    return;
+  }
+  if (!OS_KINDS.includes(os)) throw new Error('Тип ОС: linux или windows');
+  d.prepare('INSERT OR REPLACE INTO template_os (vmid, os, at) VALUES (?, ?, ?)')
+    .run(Number(vmid), os, new Date().toISOString());
+}
+
+/* ── Установка пароля Administrator на Windows (фоновая, через guest agent) ── */
+
+/**
+ * Отметить фазу настройки Windows. status: pending | ok | failed.
+ * Пишем при старте фоновой задачи и при каждом её исходе — панель и биллинг
+ * читают это, чтобы не показывать клиенту пустое место вместо объяснения.
+ */
+function setWinSetup(vmid, status, { attempts = 0, error = null } = {}) {
+  const d = getDb();
+  const now = new Date().toISOString();
+  const prev = d.prepare('SELECT started_at FROM win_setup WHERE vmid = ?').get(Number(vmid));
+  d.prepare(
+    `INSERT OR REPLACE INTO win_setup (vmid, status, attempts, started_at, updated_at, error)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(Number(vmid), status, Number(attempts) || 0, (prev && prev.started_at) || now, now, error || null);
+}
+
+function getWinSetup(vmid) {
+  return getDb().prepare(
+    'SELECT vmid, status, attempts, started_at AS startedAt, updated_at AS updatedAt, error FROM win_setup WHERE vmid = ?'
+  ).get(Number(vmid)) || null;
+}
+
+/** Все машины, где установка пароля Windows провалилась — для плашки админу. */
+function listWinSetupFailed() {
+  return getDb().prepare(
+    "SELECT vmid, status, attempts, updated_at AS updatedAt, error FROM win_setup WHERE status = 'failed' ORDER BY updated_at DESC"
+  ).all();
+}
+
+function deleteWinSetup(vmid) {
+  getDb().prepare('DELETE FROM win_setup WHERE vmid = ?').run(Number(vmid));
+}
+
 /* ── Журнал действий ── */
 function audit(actor, action, vmid, details) {
   getDb().prepare('INSERT INTO audit (at, actor, action, vmid, details) VALUES (?, ?, ?, ?, ?)')
@@ -277,9 +439,9 @@ function listAudit(limit = 200) {
 /* ── Сетевые назначения ВМ ── */
 function setVmNet(rec) {
   getDb().prepare(
-    `INSERT OR REPLACE INTO vm_net (vmid, vm_ip, mode, public_ip, ssh_port, port_base, port_count, rdp_port)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(rec.vmid, rec.vm_ip, rec.mode, rec.public_ip ?? null, rec.ssh_port ?? null, rec.port_base ?? null, rec.port_count ?? 10, rec.rdp_port ?? null);
+    `INSERT OR REPLACE INTO vm_net (vmid, vm_ip, mode, public_ip, ssh_port, port_base, port_count, rdp_port, os)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(rec.vmid, rec.vm_ip, rec.mode, rec.public_ip ?? null, rec.ssh_port ?? null, rec.port_base ?? null, rec.port_count ?? 10, rec.rdp_port ?? null, rec.os ?? null);
 }
 function getVmNet(vmid) {
   return getDb().prepare('SELECT * FROM vm_net WHERE vmid = ?').get(Number(vmid)) || null;
@@ -367,8 +529,11 @@ module.exports = {
   getSecret, hashPassword, verifyPassword,
   getSetting, setSetting,
   listOsTemplates, getOsTemplate, createOsTemplate, deleteOsTemplate,
+  listTemplateOs, getTemplateOs, setTemplateOs,
+  setWinSetup, getWinSetup, listWinSetupFailed, deleteWinSetup,
   audit, listAudit,
   findUser, listUsers, countUsers, createUser, updateUser, deleteUser,
+  setTotpSecret, enableTotp, disableTotp, useRecoveryCode,
   createApiKey, listApiKeys, verifyApiKey, deleteApiKey,
   suspendVm, unsuspendVm, isSuspended,
   setVmNet, getVmNet, listVmNet, deleteVmNet,

@@ -42,20 +42,46 @@
                   </div>
                 </div>
                 <v-form @submit.prevent="doLogin">
-                  <v-text-field v-model="loginForm.username" label="Пользователь"
-                    prepend-inner-icon="mdi-account" variant="outlined" density="comfortable"
-                    autocomplete="username" class="mb-2" hide-details="auto"></v-text-field>
-                  <v-text-field v-model="loginForm.password" label="Пароль" type="password"
-                    prepend-inner-icon="mdi-lock" variant="outlined" density="comfortable"
-                    autocomplete="current-password" class="mb-2" hide-details="auto"></v-text-field>
-                  <v-text-field v-if="needsSetup" v-model="loginForm.password2" label="Пароль ещё раз"
-                    type="password" prepend-inner-icon="mdi-lock-check" variant="outlined"
-                    density="comfortable" class="mb-2" hide-details="auto"></v-text-field>
+                  <!-- Шаг 1: логин и пароль -->
+                  <template v-if="!loginTwofa">
+                    <v-text-field v-model="loginForm.username" label="Пользователь"
+                      prepend-inner-icon="mdi-account" variant="outlined" density="comfortable"
+                      autocomplete="username" class="mb-2" hide-details="auto"></v-text-field>
+                    <v-text-field v-model="loginForm.password" label="Пароль" type="password"
+                      prepend-inner-icon="mdi-lock" variant="outlined" density="comfortable"
+                      autocomplete="current-password" class="mb-2" hide-details="auto"></v-text-field>
+                    <v-text-field v-if="needsSetup" v-model="loginForm.password2" label="Пароль ещё раз"
+                      type="password" prepend-inner-icon="mdi-lock-check" variant="outlined"
+                      density="comfortable" class="mb-2" hide-details="auto"></v-text-field>
+                  </template>
+
+                  <!-- Шаг 2: код двухфакторной авторизации -->
+                  <template v-else>
+                    <div class="text-body-2 text-medium-emphasis mb-3">
+                      <v-icon size="18" class="mr-1">mdi-shield-key</v-icon>
+                      {{ loginRecovery
+                        ? 'Введите один из резервных кодов — он сработает только один раз.'
+                        : 'Введите 6-значный код из приложения-аутентификатора.' }}
+                    </div>
+                    <v-text-field v-model="loginForm.code" autofocus
+                      :label="loginRecovery ? 'Резервный код' : 'Код подтверждения'"
+                      :placeholder="loginRecovery ? 'XXXX-XXXX' : '000000'"
+                      :maxlength="loginRecovery ? 12 : 6"
+                      prepend-inner-icon="mdi-shield-key" variant="outlined" density="comfortable"
+                      autocomplete="one-time-code" class="mb-2 mono" hide-details="auto"></v-text-field>
+                    <div class="d-flex justify-space-between align-center mb-1">
+                      <v-btn variant="text" size="small" @click="loginRecovery = !loginRecovery; loginForm.code = ''">
+                        {{ loginRecovery ? 'Код из приложения' : 'Резервный код' }}
+                      </v-btn>
+                      <v-btn variant="text" size="small" @click="cancelTwofaLogin">Назад</v-btn>
+                    </div>
+                  </template>
+
                   <v-alert v-if="loginError" type="error" density="compact" variant="tonal" class="mb-3">
                     {{ loginError }}
                   </v-alert>
                   <v-btn type="submit" block size="large" color="primary" :loading="loginBusy" class="mt-2">
-                    {{ needsSetup ? 'Создать администратора' : 'Войти' }}
+                    {{ loginTwofa ? 'Подтвердить' : (needsSetup ? 'Создать администратора' : 'Войти') }}
                   </v-btn>
                 </v-form>
               </v-card>
@@ -219,6 +245,11 @@
                     {{ item.role === 'admin' ? 'администратор' : 'клиент' }}
                   </v-chip>
                 </template>
+                <template #item.totpEnabled="{ item }">
+                  <v-chip size="small" variant="tonal" :color="item.totpEnabled ? 'success' : ''">
+                    {{ item.totpEnabled ? 'включена' : '—' }}
+                  </v-chip>
+                </template>
                 <template #item.vms="{ item }">
                   <span class="mono">{{ (item.vms || []).map(v => '#' + v).join(', ') || '—' }}</span>
                 </template>
@@ -229,6 +260,9 @@
                   <div class="d-flex justify-end ga-1">
                     <v-btn size="small" variant="tonal" icon="mdi-pencil" title="Изменить"
                       @click="openUserDialog(item)"></v-btn>
+                    <v-btn v-if="item.totpEnabled" size="small" variant="tonal" color="warning"
+                      icon="mdi-shield-off" title="Сбросить 2FA (клиент потерял телефон)"
+                      @click="resetUserTwofa(item)"></v-btn>
                     <v-btn v-if="item.username !== user.username" size="small" variant="tonal"
                       color="error" icon="mdi-delete" title="Удалить" @click="deleteUser(item)"></v-btn>
                   </div>
@@ -282,15 +316,53 @@
               Доступные для установки образы ОС (шаблоны кластера). При создании или переустановке
               сервера выбирается один из них.
             </div>
+
+            <!-- Провал фоновой установки пароля Administrator: раньше об этом знал
+                 только журнал, а клиент просто оставался без доступа к машине. -->
+            <v-alert v-if="winFailed.length" type="error" variant="tonal" density="comfortable" class="mb-4">
+              <div class="font-weight-bold mb-1">Не установлен пароль Administrator</div>
+              <div class="text-body-2 mb-2">
+                На этих Windows-машинах QEMU guest agent так и не ответил — пароль клиенту не задан.
+                Проверьте, что в госте установлен и запущен qemu-guest-agent, затем задайте пароль
+                вручную на странице сервера («Сменить пароль»).
+              </div>
+              <div v-for="w in winFailed" :key="w.vmid" class="text-body-2">
+                <a :href="'#/server/' + w.vmid" class="font-weight-bold">#{{ w.vmid }}</a>
+                — попыток: {{ w.attempts }}<span v-if="w.error"> · {{ w.error }}</span>
+              </div>
+            </v-alert>
+
+            <div class="text-medium-emphasis text-caption mb-2">
+              Тип ОС определяет весь сценарий выдачи: <b>Linux</b> — root, SSH и cloud-init
+              vendor-сниппет; <b>Windows</b> — Administrator, проброс RDP и пароль через
+              QEMU guest agent (vendor-сниппет к Windows не применяется). Автоопределение идёт по
+              <span class="mono">ostype</span> шаблона; если ostype не выставлен, тип угадывается
+              по имени — тогда задайте его вручную.
+            </div>
             <v-row dense class="mb-4">
               <v-col v-for="os in osImages" :key="os.vmid" cols="12" sm="6" md="4">
-                <v-card rounded="lg" class="pa-4 d-flex align-center ga-3" style="height:100%">
-                  <v-icon size="40" color="primary">{{ osIcon(os.name) }}</v-icon>
-                  <div style="min-width:0">
-                    <div class="font-weight-bold">{{ osPretty(os.name) }}</div>
-                    <div class="text-caption text-medium-emphasis">
-                      #{{ os.vmid }} · {{ os.type === 'qemu' ? 'KVM' : 'LXC' }} · шаблон
+                <v-card rounded="lg" class="pa-4" style="height:100%">
+                  <div class="d-flex align-center ga-3 mb-3">
+                    <v-icon size="40" :color="os.os === 'windows' ? 'info' : 'primary'">{{ osIcon(os.name) }}</v-icon>
+                    <div style="min-width:0">
+                      <div class="font-weight-bold">{{ osPretty(os.name) }}</div>
+                      <div class="text-caption text-medium-emphasis">
+                        #{{ os.vmid }} · {{ os.type === 'qemu' ? 'KVM' : 'LXC' }} ·
+                        <span class="mono">ostype={{ os.ostype || '—' }}</span>
+                      </div>
                     </div>
+                  </div>
+                  <v-select :model-value="os.osSource === 'manual' ? os.os : null"
+                    :items="[{title:'Автоопределение (' + osSourceLabel(os.osSource === 'manual' ? os.osDetected : os.osSource) + ')', value:null},{title:'Linux',value:'linux'},{title:'Windows',value:'windows'}]"
+                    label="Тип ОС" variant="outlined" density="compact" hide-details
+                    @update:model-value="setTemplateOs(os, $event)"></v-select>
+                  <div class="d-flex align-center ga-2 mt-2">
+                    <v-chip size="x-small" variant="tonal" :color="os.os === 'windows' ? 'info' : 'success'">
+                      {{ os.os === 'windows' ? 'Windows' : 'Linux' }}
+                    </v-chip>
+                    <span class="text-caption text-medium-emphasis">{{ osSourceLabel(os.osSource) }}</span>
+                    <v-icon v-if="osSourceWeak(os)" size="16" color="warning"
+                      title="Тип угадан ненадёжно — подтвердите его вручную">mdi-alert</v-icon>
                   </div>
                 </v-card>
               </v-col>
@@ -364,6 +436,114 @@
             </v-card>
           </template>
 
+          <!-- ── Профиль и безопасность (доступен всем) ── -->
+          <template v-if="route === 'profile'">
+            <v-row>
+              <v-col cols="12" md="9" lg="7">
+                <v-card rounded="lg" class="pa-4 mb-4">
+                  <div class="d-flex align-center">
+                    <v-icon class="mr-2" size="26">mdi-account-circle</v-icon>
+                    <span class="text-h6 font-weight-bold mr-2">{{ user.username }}</span>
+                    <v-chip size="small" variant="tonal" :color="isAdmin ? 'warning' : 'success'">
+                      {{ isAdmin ? 'администратор' : 'клиент' }}
+                    </v-chip>
+                  </div>
+                </v-card>
+
+                <v-card rounded="lg" class="pa-4">
+                  <div class="d-flex align-center mb-3">
+                    <v-icon class="mr-2">mdi-shield-lock</v-icon>
+                    <span class="text-h6">Двухфакторная авторизация</span>
+                    <v-spacer></v-spacer>
+                    <v-chip size="small" variant="tonal" :color="twofa && twofa.enabled ? 'success' : ''">
+                      {{ twofa && twofa.enabled ? 'включена' : 'выключена' }}
+                    </v-chip>
+                  </div>
+
+                  <div v-if="!twofa" class="text-medium-emphasis text-body-2">Загрузка…</div>
+
+                  <!-- ── Выключена: включение ── -->
+                  <template v-else-if="!twofa.enabled">
+                    <div class="text-body-2 text-medium-emphasis mb-4" style="line-height:1.7">
+                      При входе в панель кроме пароля будет запрашиваться одноразовый код из
+                      приложения-аутентификатора (Google Authenticator, Aegis, 1Password и т. п.).
+                    </div>
+
+                    <v-btn v-if="!twofaSetup" color="primary" prepend-icon="mdi-shield-plus"
+                      :loading="twofaBusy" @click="startTwofa">Включить</v-btn>
+
+                    <template v-else>
+                      <v-alert type="info" variant="tonal" density="compact" class="mb-4">
+                        <template v-if="twofaQr">
+                          Отсканируйте QR-код приложением-аутентификатором, затем введите код,
+                          который оно покажет. Если камеры нет — добавьте секрет вручную.
+                        </template>
+                        <template v-else>
+                          Добавьте секрет в приложение — вручную или по ссылке ниже, — затем введите код,
+                          который оно покажет.
+                        </template>
+                      </v-alert>
+                      <div v-if="twofaQr" class="d-flex justify-center mb-4">
+                        <img :src="twofaQr.src" :width="twofaQr.px" :height="twofaQr.px"
+                          class="qr-code" alt="QR-код для приложения-аутентификатора">
+                      </div>
+                      <v-text-field :model-value="twofaSetup.secret" label="Секрет (base32) — для ручного ввода"
+                        readonly variant="outlined" density="comfortable" class="mono mb-2" hide-details="auto"
+                        append-inner-icon="mdi-content-copy"
+                        @click:append-inner="copyText(twofaSetup.secret)"></v-text-field>
+                      <v-text-field :model-value="twofaSetup.otpauth" label="Ссылка otpauth://" readonly
+                        variant="outlined" density="comfortable" class="mono mb-2" hide-details="auto"
+                        append-inner-icon="mdi-content-copy"
+                        @click:append-inner="copyText(twofaSetup.otpauth)"></v-text-field>
+                      <div class="mb-4">
+                        <a :href="twofaSetup.otpauth" class="text-primary text-body-2">Открыть в приложении</a>
+                      </div>
+                      <v-text-field v-model="twofaCode" label="Код из приложения" placeholder="000000"
+                        maxlength="6" prepend-inner-icon="mdi-shield-key" variant="outlined"
+                        density="comfortable" class="mono mb-3" hide-details="auto"
+                        autocomplete="one-time-code" @keyup.enter="confirmTwofa"></v-text-field>
+                      <div class="d-flex ga-2">
+                        <v-btn color="primary" :loading="twofaBusy" @click="confirmTwofa">Подтвердить</v-btn>
+                        <v-btn variant="text" @click="cancelTwofa">Отмена</v-btn>
+                      </div>
+                    </template>
+                  </template>
+
+                  <!-- ── Включена: выключение ── -->
+                  <template v-else>
+                    <div class="text-body-2 text-medium-emphasis mb-4" style="line-height:1.7">
+                      Вход в панель защищён кодом из приложения.
+                      Резервных кодов осталось: <b>{{ twofa.recoveryLeft }}</b>.
+                      <span v-if="!twofa.recoveryLeft">
+                        Если потеряете телефон — обратитесь в поддержку, администратор сбросит 2FA.
+                      </span>
+                    </div>
+                    <v-text-field v-model="twofaDisableCode" label="Код из приложения или резервный код"
+                      placeholder="000000" maxlength="12" prepend-inner-icon="mdi-shield-key"
+                      variant="outlined" density="comfortable" class="mono mb-3" hide-details="auto"
+                      autocomplete="one-time-code" @keyup.enter="disableTwofa"></v-text-field>
+                    <v-btn color="error" variant="tonal" prepend-icon="mdi-shield-off"
+                      :loading="twofaBusy" @click="disableTwofa">Выключить</v-btn>
+                  </template>
+
+                  <!-- ── Резервные коды: показываются ровно один раз ── -->
+                  <template v-if="twofaRecoveryCodes">
+                    <v-divider class="my-4"></v-divider>
+                    <v-alert type="warning" variant="tonal" density="compact" class="mb-3">
+                      Сохраните резервные коды в надёжном месте — больше они не покажутся.
+                      Каждый код срабатывает один раз.
+                    </v-alert>
+                    <v-row dense class="mono">
+                      <v-col v-for="c in twofaRecoveryCodes" :key="c" cols="6" sm="4">{{ c }}</v-col>
+                    </v-row>
+                    <v-btn class="mt-3" size="small" variant="tonal" prepend-icon="mdi-content-copy"
+                      @click="copyRecoveryCodes">Скопировать все</v-btn>
+                  </template>
+                </v-card>
+              </v-col>
+            </v-row>
+          </template>
+
           <!-- ── Журнал (админ) ── -->
           <template v-if="route === 'audit'">
             <v-card rounded="lg">
@@ -428,6 +608,13 @@
                     </v-list>
                   </v-menu>
                 </div>
+                <!-- Установка пароля Administrator: идёт / провалилась. Раньше клиент
+                     Windows-машины просто не получал пароль и не знал почему. -->
+                <v-alert v-if="serverConn && serverConn.winSetup && serverConn.winSetup.message"
+                  :type="serverConn.winSetup.status === 'failed' ? 'error' : 'info'"
+                  variant="tonal" density="compact" class="mt-3">
+                  {{ serverConn.winSetup.message }}
+                </v-alert>
                 <!-- Чипы характеристик -->
                 <div class="d-flex flex-wrap ga-2 mt-3">
                   <v-chip size="small" variant="tonal" color="primary" prepend-icon="mdi-ip-network">IPv4: {{ serverConn && serverConn.ipv4 ? serverConn.ipv4 : '…' }}</v-chip>
@@ -799,12 +986,21 @@
         <v-card rounded="xl" class="pa-2" v-if="connInfo">
           <v-card-title><v-icon color="primary" class="mr-2">mdi-lan-connect</v-icon>Данные подключения</v-card-title>
           <v-card-text>
-            <div class="text-caption text-medium-emphasis">Подключение по SSH</div>
+            <div class="text-caption text-medium-emphasis">{{ connInfo.isWin ? 'Подключение по RDP' : 'Подключение по SSH' }}</div>
             <v-text-field :model-value="connInfo.ssh" readonly variant="outlined" density="compact" class="mono mb-2"
               append-inner-icon="mdi-content-copy" @click:append-inner="copyText(connInfo.ssh)"></v-text-field>
+            <v-alert v-if="connInfo.winSetup && connInfo.winSetup.message"
+              :type="connInfo.winSetup.status === 'failed' ? 'error' : 'info'"
+              variant="tonal" density="compact" class="mb-2">
+              {{ connInfo.winSetup.message }}
+            </v-alert>
             <template v-if="connInfo.net && connInfo.net.mode === 'ports'">
               <div class="text-caption text-medium-emphasis">Проброшенные порты (на IP {{ connInfo.wan }})</div>
-              <div class="mono text-body-2 mb-2">{{ connInfo.net.port_base }}–{{ connInfo.net.port_base + connInfo.net.port_count - 1 }} → внутрь сервера · SSH-порт {{ connInfo.net.ssh_port }} → 22</div>
+              <div class="mono text-body-2 mb-2">
+                {{ connInfo.net.port_base }}–{{ connInfo.net.port_base + connInfo.net.port_count - 1 }} → внутрь сервера ·
+                <template v-if="connInfo.isWin">RDP-порт {{ connInfo.net.rdp_port }} → 3389</template>
+                <template v-else>SSH-порт {{ connInfo.net.ssh_port }} → 22</template>
+              </div>
             </template>
             <template v-else-if="connInfo.net && connInfo.net.mode === 'ip'">
               <div class="text-caption text-medium-emphasis">Выделенный IP</div>
@@ -1144,6 +1340,7 @@
 <script src="/vendor/js/vue.global.prod.js"></script>
 <script src="/vendor/js/vuetify.min.js"></script>
 <script src="/vendor/js/uPlot.iife.min.js"></script>
+<script src="/qr.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
