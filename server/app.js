@@ -921,6 +921,19 @@ route('GET', '/api/billing/vms/:vmid', async (ctx) => {
   return { ...guest, suspended: store.isSuspended(guest.vmid) };
 });
 
+// Сетевые данные машины для БИЛЛИНГА (строка подключения в карточке сервера).
+// То же, что GET /api/vms/:vmid/network, но под API-ключом: биллинг ходит сюда без
+// пользовательской сессии. Без этого карточка VDS после покупки показывала блок
+// «Доступ к серверу» с пустыми полями — клиенту не к чему было подключаться.
+// ssh_port проброшен DNAT на vm_ip:22 (см. netfwd), поэтому строка = wan:ssh_port.
+route('GET', '/api/billing/vms/:vmid/network', async (ctx) => {
+  requireApiKey(ctx);
+  const vmid = Number(ctx.params.vmid);
+  const guest = await findGuest(vmid);
+  if (!guest) throw httpError(404, 'Машина не найдена');
+  return { vmid, net: store.getVmNet(vmid), wan: netfwd.wanIp() };
+});
+
 route('POST', '/api/billing/vms/:vmid/suspend', async (ctx) => {
   requireApiKey(ctx);
   return doSuspend(Number(ctx.params.vmid), ctx.body.reason);
